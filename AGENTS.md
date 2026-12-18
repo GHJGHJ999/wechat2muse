@@ -21,12 +21,44 @@ the human: scanning a QR code.
 ## 1. Log in (human scans once)
 
 ```bash
-python3 ilink.py qrcode        # prints the path of a QR image file
-python3 ilink.py login <qrcode-id>
+python3 ilink.py login --new   # one command: QR image, then waits for the scan
 ```
 
-Show the QR image to the user and wait for them to scan and confirm in
-WeChat. On success the session is saved to `$ILINK_DATA_DIR/session.json`.
+Run it in the background (it waits 300 seconds; `login --new 600` waits
+longer) and read its output as it arrives. The first line to act on is
+`QR_IMAGE:<path>` (or `QR_URL:<url>`): show that image to the user and
+wait for them to scan and confirm in WeChat. The QR code's id stays
+inside the process, so this works when your shell's output is a pipe.
+(The older two-step form — `ilink.py qrcode`, then
+`ilink.py login <qrcode-id>` — still works, but `qrcode` prints the full
+id only on an interactive terminal; on a pipe it prints a prefix, which
+`login` cannot use.)
+
+While it waits, the output can say:
+
+- `LOGIN_PIN_REQUIRED` — the phone shows a few digits to confirm the
+  login. Ask the user for them, then run, from another shell,
+  `python3 ilink.py login-pin <digits>` (it prints `LOGIN_PIN_QUEUED`
+  and the waiting `login` picks the digits up). `LOGIN_PIN_ACCEPTED`
+  follows when they were right; `LOGIN_PIN_WRONG` means ask again (the
+  phone may show new digits). The digits are a one-time credential: they
+  are never printed, kept in a 0600 file, used once and ignored after ten
+  minutes. Do not repeat them anywhere else.
+- `LOGIN_PIN_BLOCKED` (too many wrong digits) or an expired code —
+  `login` fetches a fresh QR code by itself, up to three times, and
+  prints a NEW `QR_IMAGE:` line each time: show the user the new image.
+  After the third it gives up with `LOGIN_FAILED:expired` (or
+  `LOGIN_FAILED:verify_code_blocked`).
+- `LOGIN_REDIRECT_HOST:<host>` — the account is served from another data
+  centre and later calls go there. Nothing to do. Only `*.qq.com` /
+  `*.wechat.com` hosts (plus `ILINK_HOST_ALLOW`) are ever followed;
+  `LOGIN_REDIRECT_REFUSED:<host>` says one was not.
+- `LOGIN_ALREADY_BOUND` — this account is already bound to the bridge
+  and the saved session stays valid.
+- `LOGIN_OK` — logged in. `LOGIN_TIMEOUT` or `LOGIN_FAILED:<why>`
+  (exit 1) — nothing was saved; run it again.
+
+On success the session is saved to `$ILINK_DATA_DIR/session.json`.
 That file is a **login credential**: keep it local, never commit it, never
 send it anywhere.
 
@@ -211,8 +243,31 @@ atomic `mv`. When woken, handle the batch under this contract:
   to bullets with literal `[ ]` / `[x]`), image syntax (only the alt
   text survives — send pictures with `send-image` instead), or `$...$`
   formulas (the delimiters are stripped and the content shows as-is).
-- The script already lit the "typing…" indicator on arrival; refresh it if
-  composing takes >30s and stop it after sending.
+- The script already lit the "typing…" indicator on arrival. With the
+  resident daemon (hybrid mode) the bridge keeps it lit by itself: a
+  refresh every 5 seconds (`ILINK_TYPING_KEEPALIVE`, clamped 2–60; `0` or
+  `off` switches it off) for as long as a batch is waiting or claimed,
+  capped at `ILINK_TYPING_MAX_SECS` (default 300) per batch — so there is
+  nothing for you to refresh, and the indicator ends on its own once the
+  work is done. `reply` (or `ilink.py typing <owner_id> stop`) ends it at
+  once. In hook-only mode nothing repeats it: refresh it yourself if
+  composing takes >30s, and stop it after sending (`reply` does).
+- Instant commands (opt-in, `ILINK_INSTANT_COMMANDS=1` in the daemon's or
+  hook's environment): an owner message that is exactly `/ping`,
+  `/status`, `/help` or `/echo <text>` is answered by the bridge itself
+  during the poll round — no worker is woken and no model turn is spent —
+  so the owner can check the channel from the chat even while you are busy
+  or down. Such a message never reaches you, so a "missing" `/ping` in the
+  batch is not a bug. Anything else (media, a quote, extra words after the
+  command, an unknown command) goes to you as normal: `/status of the
+  project?` is a question for you, not a command. The replies read local
+  bridge state only and run no tool.
+- Notify lifecycle (opt-in, `ILINK_NOTIFY_LIFECYCLE=1`): the daemon tells
+  the backend when it starts and stops (the official client's
+  `notifystart` / `notifystop` calls, best effort, outcome in
+  `ilink-daemon.log`). `ilink.py notify start|stop` sends one by hand.
+  Whether the server does anything with it is unverified; leave it off
+  unless a deployment needs it.
 - Shared-context snapshot (cold start only): before composing, also read `~/hooks/state/shared-context.md` when it exists and is fresher than 6 hours — it carries recent main-chat decisions and open topics not yet in the long-term memory files. A missing, stale, or corrupt snapshot is silently skipped, and the batch proceeds as if there were none; if it contradicts the long-term memory files, the memory files win. Never re-read it while warm — your context is already current.
 - Write-back events (end of batch): if this batch produced new facts the main chat should know (a decision the owner stated, a new status for an active project, a new open topic), append at most 3 lines to `~/hooks/state/memory-events.jsonl`, one JSON object per line: {"ts": "ISO time +08:00", "source": "wechat", "type": "decision|project_update|fact|pending", "content": "one-sentence fact", "ref": "the batch's first message_id", "status": "new"}. Only facts with a source message; no inferences, nothing already in the long-term memory files, no passwords/keys/tokens/codes. Trim the oldest lines when the file passes 200 lines.
 - Write-back merge is automatic (daily, main side): a daily job triages new events and appends the qualifying ones (decision / project_update / fact only, deduped by ref and content, trivia and pending reminders skipped, conflicts held as proposed) straight into the long-term memory file under a dedicated auto-merge section — append-only, with a backup taken first. The merge never edits or deletes existing lines.
@@ -226,6 +281,11 @@ atomic `mv`. When woken, handle the batch under this contract:
   (still re-check pending before sending and log the exchange as usual,
   then wait again). On `IDLE_TIMEOUT` (default 180 quiet seconds) or
   `TOTAL_CAP` (default 30-minute session cap), end the turn quietly.
+  It looks for a follow-up every `ILINK_WARM_POLL` seconds (default 0.25,
+  so one arriving while you are warm is noticed in a fraction of a
+  second); `ILINK_WARM_IDLE` and `ILINK_WARM_TOTAL` set the two limits
+  and `ILINK_WARM_HEARTBEAT` (default 5, clamped 1–15) how often the
+  marker is refreshed.
 - Read what the user actually sent: media entries carry `media_status` —
   `ready` means a downloaded `media_path` is there: image entries — look
   at the picture; file entries (plus `file_name`) — open and read the
@@ -289,6 +349,65 @@ atomic `mv`. When woken, handle the batch under this contract:
   its real window/semantics (including ret=-2 with a message_id, and
   media re-uploads) have never been re-verified — treat them as an
   assumption to re-check on a real device, not as a fact.
+- **Answer with `ilink.py reply`**: the whole answer in one process,
+  instead of a chain of `send` calls. It sends every bubble over one
+  keep-alive connection (no interpreter start-up and TLS handshake per
+  bubble), re-checks the pending queue itself right before the first
+  bubble leaves, applies the key rules above, and stops the typing
+  indicator at the end:
+
+  ```bash
+  python3 ilink.py reply <owner_id> --key <message_id> <<'EOF'
+  Got it, looking into that now.
+  <<<bubble>>>
+  Done: 3 files changed, tests pass.
+  <<<image:/path/to/chart.png>>>
+  EOF
+  ```
+
+  A line that is exactly `<<<bubble>>>` ends a bubble. A line that is
+  exactly `<<<image:PATH>>>` (or `<<<file:PATH>>>`, `<<<video:PATH>>>`)
+  sends that file as its own bubble, so text, images and files go out in
+  order. `--json` reads an array from stdin instead
+  (`["text", {"image": "/p.png"}, {"file": "/r.pdf"}]`), and text can
+  also be given as arguments. At most 10 bubbles. Keys follow the
+  standing contract — the batch's first `message_id` for one bubble,
+  `<message_id>-1`, `-2`, … for several — so running the same `reply`
+  again after any crash is safe: delivered bubbles answer
+  `SEND_ALREADY_SENT` and the rest go out. The context token comes from
+  the contacts cache (`--ctx <token>` overrides). `reply` only answers an
+  allowlisted owner (`REPLY_NOT_OWNER` otherwise). `--no-typing-stop`
+  leaves the indicator on, for an answer you will follow with another
+  `reply`.
+
+  Output is one `REPLY_BUBBLE:<i>/<n>:<marker>` line per bubble, then
+  `REPLY_OK:<n>` (exit 0). The other outcomes:
+  - `REPLY_STALE:<k> newer message(s) …` (**exit 4**, nothing sent): newer
+    messages are waiting in the queue. Claim and merge them, compose one
+    answer against the newest context, and run `reply` again — at most 3
+    rounds; on the last one pass `--no-guard` to send anyway. This
+    replaces the manual "re-check pending" step above.
+  - `REPLY_REFUSED:<why>:<i>/<n>`, `REPLY_MEDIA_MISSING:<i>/<n>:<name>`,
+    `REPLY_EMPTY`, `REPLY_BAD_INPUT`, `REPLY_TOO_MANY` (exit 1 or 2,
+    nothing sent): fix the composition. The whole reply is validated
+    before the first bubble leaves, so a bad last bubble never strands
+    the earlier ones.
+  - `REPLY_FAILED:<i>/<n>`: bubble *i* failed after the client's own
+    single retry. Do not retry it by hand. The `send` markers apply
+    (`TOKEN_EXPIRED` exits 2, `TOKEN_STALE` exits 3), and so does the
+    `token_expired` rule below.
+- Long answers: `reply` measures text the way the official client does
+  (UTF-16 code units; its channel declares a 4000-character limit) and
+  cuts a longer bubble into several ordinary messages, at a paragraph,
+  line, sentence or word boundary, never mid-word unless nothing else
+  fits. A fenced code block that spans a cut is closed at the end of one
+  message and reopened in the next, so each message renders on its own.
+  `reply` says `REPLY_SPLIT:<k> long text bubble(s) cut at 4000
+  characters; <n> bubble(s) in all`. The pieces count toward the
+  10-bubble limit (`REPLY_TOO_MANY` says so: shorten, merge, or send the
+  long part as a file). `ILINK_REPLY_TEXT_LIMIT` changes the limit
+  (500–20000). `send` and `proactive` never cut: they send exactly what
+  they are given.
 - On `token_expired`, tell the user once that a re-scan is needed.
 - The script also runs a closed alert loop (see
   `examples/muse-hook/README.md`): an unfixed expiry is re-reported
@@ -400,6 +519,16 @@ last poll error, with a 0/1/2 exit code:
 python3 ilink.py health            # add --offline to skip the live probe
 ```
 
+Besides the verdict, `health` prints up to three informational lines that
+never change it: `api:` (the host calls go to, and why when it is not the
+default — `ILINK_BASE_URL`, the host the login returned, or a saved host
+that was refused), `features:` (what the opt-in and tunable switches
+resolve to: client identity, instant commands, notify lifecycle, typing
+keepalive, reply text limit) and `QR login:` (whether the account that
+scanned the QR code is one of the owners; the id is never printed).
+Check `features:` first when a command or the typing indicator seems not
+to work: those switches are off by default or clamped.
+
 For an end-to-end check (not just local state), run `ilink.py smoke-test`:
 it probes the token live, checks receive/ledger readiness, and — unless
 `--no-send` — sends the owner a real test text plus a 1x1 test image
@@ -496,6 +625,20 @@ claim was wrong for these locks).
   also deletes the `*.tmp-<pid>-*` files a killed writer left behind
   (older than an hour and with a dead writer pid), logging
   `SWEPT_TMP` to `ilink-daemon.log`.
+- What the daemon does besides polling (1.5; each line it logs is in
+  `ilink-daemon.log`): the typing keepalive described in the worker
+  contract (`TYPING_KEEPALIVE: every 5s, at most 300s per batch` at
+  start; `TYPING_KEEPALIVE_CAP`, `TYPING_KEEPALIVE_GAVE_UP` when it
+  stops; `typing_session.json` in the data dir records whom it is lit
+  for), the opt-in notify lifecycle (`NOTIFY_START` / `NOTIFY_STOP`
+  with the outcome; the stop waits at most 3 seconds so a slow endpoint
+  cannot hold the exit) and the opt-in instant commands (answered inside
+  the poll round). The hook-only driver has none of the keepalive;
+  instant commands also work there, since they live in `poll`.
+- Contract upgrades: `ilink.py update-to` replaces `ilink.py` and the hook
+  scripts but cannot upgrade this file. After an update that changed it,
+  diff `AGENTS.md.new` against your copy and sync by hand — in particular
+  the `reply` command and the `login --new` flow above only exist in 1.5+.
 - Keeper (`examples/muse-hook/ilink-keeper.sh`, run by the dispatcher
   every round):
   (a) restores a missing unit from the home backup and starts an

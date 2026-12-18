@@ -73,7 +73,9 @@ WeChat の会話内からは決して行えません。このロックにより�
   （2 つの enum/エンコーディングの不一致）があり、コードコメントに記載しています
 - **「入力中…」インジケーター** — 返信の作成中に点灯します
   （`getconfig` で `typing_ticket` を取得し、`sendtyping` で切り替えます。チケットは
-  9 分間キャッシュされます）。これにより、ユーザーは bot が動いていることを確認できます
+  9 分間キャッシュされます。daemon モードでは、バッチの処理が終わるまで（最長 5 分）
+  5 秒ごとに更新し続けるので、一瞬だけ光って消えることはありません）。
+  これにより、ユーザーは bot が動いていることを確認できます
 - **プロアクティブプッシュ** — ドキュメント化されていませんが、キャッシュした
   `context_token` を使った `sendmessage` でユーザーに先にメッセージを送れます
   （キャッシュしたトークンが古い場合は、トークンなしでのフォールバック再試行を行います）
@@ -128,6 +130,26 @@ WeChat の会話内からは決して行えません。このロックにより�
   最中でも即座に停止できる daemon、すべてのタイマーを単調時計に。どの書き込み点で
   プロセスが落ちても、返信は失われず重複もしません。数値と、100 倍に届かなかった
   箇所についての率直な説明は、下の「性能と信頼性（1.4）」にあります
+- **公式クライアントにより近く（1.5）** — すべてのリクエストに、公式クライアントが
+  宣言する身元（`iLink-App-Id` / `iLink-App-ClientVersion` ヘッダー、
+  `base_info.bot_agent`）を付けます。QR ログインは公式の流れに沿います（コードの取得は
+  POST、スマホに表示される確認用の数字、別データセンターへのリダイレクト、
+  「バインド済み」）。ログインが返したホストは以降の呼び出しに使われます
+  （ドメインの許可リスト付き）。`ilink.py login --new` は QR コードの取得とスキャン待ちを
+  1 つのコマンドで行うので、出力がパイプのエージェントでもログインできます。
+  どこが公式の挙動で、どこがこのプロジェクトの拡張で、どこが実機で未確認かは
+  [`docs/PROTOCOL.md`](docs/PROTOCOL.md) を参照してください
+- **1 つのコマンドで回答を送り切る（1.5）** — `ilink.py reply`：複数の吹き出し、
+  テキストと画像 / ファイルの混在、1 つのプロセス・1 本の接続、キューの再確認
+  （新しいメッセージがあれば終了コード 4 になり、Muse がまとめて答え直します）、
+  終了時に「入力中…」を自動で止めます。クラッシュ後に同じ内容で再実行しても
+  重複しません。長いテキストは公式クライアントと同じ方式（1 通 4000 文字、UTF-16 単位）で
+  段落・文の区切りで分割し、コードフェンスは分割をまたぐときに閉じて開き直します
+- **追い質問がより速く、任意の即時コマンド（1.5）** — 待機中の worker はキューを
+  0.25 秒ごとに確認します（以前は最大 5 秒）。任意の `/ping`、`/status`、`/help`、
+  `/echo` はブリッジ自身が答えます。worker は起こされず、トークンも消費せず、
+  Muse が忙しい・停止中でも疎通を確認できます（デフォルトは無効。下の「1.5」と
+  「既知の制限事項」を参照）
 - **人間らしい返信、磨き上げ済み** — 返信は人間がメッセージを打つように読めます。
   長い文は短い文に分け、結論を先に、その後に
   詳細を、テンプレート的な言い回しを使わず平易な言葉で書きます。自然に区切れる内容は
@@ -260,6 +282,75 @@ unit が消えていたら home のバックアップから復旧して起動し
 
 詳細は `examples/muse-hook/README.md` と `AGENTS.md` §2、§2.5、§4 を参照してください。
 
+## 1.5：公式クライアントにより近く、Muse との会話をより快適に
+
+1.5 は 2 つのことを行います。**ブリッジの通信上の挙動を Tencent 公式クライアント
+（`Tencent/openclaw-weixin`）に近づける**ことと、**「あなたがメッセージを送る → Muse が
+作業する → 答える」という流れを滑らかにする**ことです。どこが公式の挙動で、どこが
+このプロジェクトの拡張で、どこが実機で未確認かを 1 項目ずつ示した表は
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) にあります。
+
+**体感できること**
+
+| 体感 | 仕組み |
+|---|---|
+| 追い質問が早く拾われる | 待機中の worker はキューを 0.25 秒ごとに確認します（以前は最大 5 秒）。`reply` は 1 つのプロセス・1 本の接続ですべての吹き出しを送ります |
+| 「入力中…」が一瞬で消えない | daemon がバッチの処理が終わるまで 5 秒ごとに更新します（最長 5 分、その後は自動で取り消し） |
+| 長い回答が切り捨てられず、拒否もされない | `reply` は公式クライアントの 1 通 4000 文字（UTF-16 単位）で、段落や文の区切りで分割します。分割をまたぐコードフェンスは閉じて開き直します |
+| 古い質問への的外れな回答がない | `reply` は送信前に自分でキューを再確認します。新しいメッセージがあれば終了コード 4 になり、Muse がまとめて答え直します |
+| Muse が忙しい・停止中でも疎通確認できる | 任意の `/ping`、`/status`、`/help`、`/echo`：ブリッジが答え、worker は起こされず、トークンも消費しません |
+
+**通信の整合性**：すべてのリクエストに公式クライアントが宣言する身元
+（`iLink-App-Id`、`iLink-App-ClientVersion`、`base_info.bot_agent`。
+`ILINK_CLIENT_IDENTITY=0` で 1.5 以前の通信形式に戻せます）を付けます。QR ログインは
+公式の流れに沿います（コード取得は POST、スマホに表示される数字、別データセンターへの
+リダイレクト、「バインド済み」）。ログインが返したホストは以降の呼び出しに使います
+（ドメインの許可リスト付き）。`-14` は `ret` / `errcode` / `code` のどれにあっても有効です。
+公式の `notifystart` / `notifystop` も追加しました。
+
+**新しいコマンド**
+
+```bash
+python3 ilink.py login --new         # 1 コマンド：QR 画像のパスを表示し、スキャンを待つ（パイプでも使えます）
+python3 ilink.py login-pin <数字>     # スマホに数字が表示されたら、待機中の login に渡します
+python3 ilink.py reply <owner_id> --key <message_id> <<'EOF'   # 1 回で答え切る：複数の吹き出し、テキスト + メディア
+1 つ目
+<<<bubble>>>
+2 つ目
+<<<image:/path/to/chart.png>>>
+EOF
+python3 ilink.py notify start|stop   # 公式の開始/停止通知を手動で送ります（ベストエフォート）
+python3 ilink.py health              # api: / features: / QR login: の 3 行も表示されます（判定は変わりません）
+```
+
+**新しいスイッチ**（すべて任意）
+
+| 環境変数 | デフォルト | 効果 |
+|---|---|---|
+| `ILINK_INSTANT_COMMANDS` | 無効 | `1` で `/ping` `/status` `/help` `/echo` を有効にします |
+| `ILINK_TYPING_KEEPALIVE` / `ILINK_TYPING_MAX_SECS` | 5 / 300 | 「入力中」の更新間隔（2〜60 秒、`0` / `off` で無効）/ 1 バッチで点灯し続ける最長秒数 |
+| `ILINK_REPLY_TEXT_LIMIT` | 4000 | `reply` が送る 1 通のテキストの最大長（500〜20000、UTF-16 単位） |
+| `ILINK_NOTIFY_LIFECYCLE` | 無効 | `1` で daemon が起動/停止時に `notifystart` / `notifystop` を送ります |
+| `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | 待機中の worker がキューを確認する間隔 / マーカーを更新する間隔（秒） |
+| `ILINK_CLIENT_IDENTITY` | 有効 | `0` で 1.5 以前の通信形式に戻します |
+
+**率直な説明**：1.5 で新しくなった通信上の挙動はすべて、**スクリプト化した偽サーバーに
+対してのみテストしており、本物の iLink サーバーにはつないでいません**。公式の挙動は
+Tencent のドキュメントとソースに従って実装しました。4000 文字を超えるテキスト、
+`notifystart` / `notifystop`、更新された「入力中…」にサーバーがどう反応するかは、実機でしか
+分かりません。[`docs/PROTOCOL.md`](docs/PROTOCOL.md) の末尾に 6 ステップの実機チェックリスト
+があり、どの項目にも無効化スイッチがあります。テストについては、1,385 件のテスト
+スイート全体が Python 3.10〜3.13 で通っており、新機能ごとにミューテーションテストも
+行いました（`ilink.py` に 300 か所以上の欠陥を意図的に注入し、1 つ残らず少なくとも 1 つの
+テストが失敗することを確認しています）。「どう検証したか」の差分テストはリクエスト
+ヘッダーも比較するようになり、元の 1.3.3 と 1.4.0 の両方に対して、クライアント識別を
+有効にした場合と `ILINK_CLIENT_IDENTITY=0` の場合の 2 回ずつ実行しました。後者では
+旧来の通信形式に戻ることを確認しており、わざとスイッチを壊したコピーではこの実行が
+失敗します。クラッシュテスト（`bench/chaos.py`）も 1.5 のツリーで再実行し、`reply` を
+そのすべてのクラッシュ点（68 か所）で強制終了する場面を新たに加えました。合計 244 か所の
+クラッシュ点と、200 件ずつの SIGKILL ストームを 3 回実行して、失われた返信も重複した返信も
+ありませんでした。
+
 ## 性能と信頼性（1.4）
 
 1.4 ではブリッジの土台（状態の保存、ネットワーク層、daemon のメインループ、
@@ -374,7 +465,10 @@ iLink サーバーには決してつなぎません）、1.3.3 と 1.4 を同じ
   すべてのエラー経路、各種のサーバー障害）を 1.3.3 と 1.4 の両方に対して実行し、標準出力、
   終了コード、ネットワーク上のリクエスト列、ディスクに残る状態を項目ごとに比較します。
   19 シナリオのうち 17 は完全に一致し、2 つは記録された理由付きの差異のみです
-  （`ALLOWED` リスト、1 行につき 1 つの理由）。不正入力のシナリオでは、1.3.3 は 53 ステップ中
+  （`ALLOWED` リスト、1 行につき 1 つの理由）。これは 1.4 リリース時の比較で、1.5 以降は
+  ハーネスがリクエストヘッダーも比較するため、1.4 の記録済みの差異がもう 1 つ見えます
+  （keep-alive プールは urllib の `Connection: close` を送らなくなりました）。1.5 自体の
+  比較は上の「1.5」の節にあります。不正入力のシナリオでは、1.3.3 は 53 ステップ中
   32 で契約を破り（トレースバック、黙ってデータを落とす、監査行を残さない…）、1.4 は 0 です。
 - **クラッシュテスト**（`bench/chaos.py`）：すべてのクラッシュ点（送信 21、旧リリースの台帳上での
   送信と移行 31、プロアクティブ 21、ファイル送信 27、コミット 8、daemon の 1 ラウンド 66、
@@ -395,9 +489,13 @@ iLink サーバーには決してつなぎません）、1.3.3 と 1.4 を同じ
 ```bash
 pip install -r requirements.txt
 
-# 1. QR login (prints a QR image path; scan it with WeChat)
-python3 ilink.py qrcode
-python3 ilink.py login <qrcode-id>     # session saved to data/session.json
+# 1. QR login, in one command: prints a QR image path (scan it with
+#    WeChat), then waits for the scan. If the phone shows verification
+#    digits, hand them over with `ilink.py login-pin <digits>`.
+python3 ilink.py login --new           # session saved to data/session.json
+#    The old two steps, `qrcode` + `login <qrcode-id>`, still work, but
+#    `qrcode` prints only a prefix of the id when its output is piped (the
+#    id is a login credential, on purpose) — use --new in scripts.
 
 # 2. Bind the owner (required): open the 10-minute binding window, then
 #    send the bot any message. The first sender becomes the Owner and
@@ -434,8 +532,7 @@ AGENTS.md のルートを使います。Docker は不要で、そもそも Muse 
 Docker がありません。）セッションとメディアは `./data` ボリュームに永続化されます。
 
 ```bash
-docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
-docker compose run --rm bot python3 ilink.py login <qrcode-id>
+docker compose run --rm bot python3 ilink.py login --new   # QR login, once
 docker compose run --rm bot python3 ilink.py bind          # message the bot within 10 min to bind the owner
 docker compose up -d                                       # --echo by default
 ```
@@ -443,11 +540,15 @@ docker compose up -d                                       # --echo by default
 コマンドのチートシート：
 
 ```bash
+python3 ilink.py login --new [wait_secs]                # log in in one command: QR image, then wait for the scan (default 300 s)
+python3 ilink.py login-pin <digits>                     # hand the digits the phone shows to a waiting login
 python3 ilink.py bind                                   # bind the owner (10-min window, first sender wins)
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
+python3 ilink.py reply <user_id> --key <id> -           # answer in several bubbles at once (body via stdin; `<<<bubble>>>` splits, `<<<image:PATH>>>` sends a picture)
 python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)
 python3 ilink.py typing <user_id> <start|stop>          # show/cancel "typing…"
+python3 ilink.py notify <start|stop>                    # the official start/stop notification (best effort; the daemon sends it only with ILINK_NOTIFY_LIFECYCLE=1)
 python3 ilink.py send-image <user_id> <ctx> <image>     # reply with an image
 python3 ilink.py send-file <user_id> <ctx> <file>       # reply with a file
 python3 ilink.py send-video <user_id> <ctx> <video>     # reply with a video
@@ -543,13 +644,28 @@ python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
   参考としてダウンロードし、アップデート後のメッセージでそのことを
   明示します。インストールされるのはリリースタグだけで、main の最新コードや
   任意の URL からインストールされることはありません。
-- **チャット内のスラッシュコマンド：未実装**：Telegram と違い、WeChat は
-  `/` を入力してもコマンドメニューを表示しません。スラッシュコマンドは
-  発見の入り口がない単なるプレーンテキストにすぎません。bot は LLM なので、
-  自然言語ですでに同じ意図をカバーできます（「調子はどう？」、
+- **チャット内のスラッシュコマンド：基本は未実装、唯一の例外はデフォルトで無効**：
+  Telegram と違い、WeChat は `/` を入力してもコマンドメニューを表示しません。
+  スラッシュコマンドは発見の入り口がない単なるプレーンテキストにすぎません。
+  bot は LLM なので、自然言語ですでに同じ意図をカバーできます（「調子はどう？」、
   「さっき言ったことは忘れて」）。正確に実行しなければならない操作
   （購読/購読解除/アップデートのインストール）は、スラッシュの代わりに
-  キーワードの完全一致を使います。
+  キーワードの完全一致を使います。唯一の例外は 1.5 から使える 4 つの任意の診断
+  コマンド（`/ping`、`/status`、`/help`、`/echo`。`ILINK_INSTANT_COMMANDS=1` のときだけ
+  有効）です。これらの価値は、Muse が忙しいときや停止中でも答えられることにあり、
+  それは LLM にはできません。メッセージ全体がこの 4 つのどれかと完全に一致する必要があり、
+  余計な語・引用・メディアを含むものは、これまでどおり Muse に渡されます。
+- **1.5 で新しくなった通信上の挙動は、本物のサーバーでは検証されていません**：
+  身元ヘッダー、QR ログインの PIN とリダイレクト、`notifystart` / `notifystop`、
+  4000 文字での分割、5 秒ごとの「入力中」更新は、公式プラグインのドキュメントと
+  ソースに従って実装し、スクリプト化した偽サーバーに対してテストしたもので、
+  本物の iLink サーバーにはつないでいません。4000 文字を超えるテキストをサーバーが
+  どう扱うかは文書化されておらず、`notifystart` / `notifystop` がサーバー側で何かを
+  するのか、スマホの「入力中」が自力でどれだけ点灯し続けるのかも不明です。
+  どの項目にも無効化スイッチがあります。[`docs/PROTOCOL.md`](docs/PROTOCOL.md) を参照してください。
+- **「入力中」の更新は daemon モードだけ**：hook のみの構成には常駐プロセスがなく
+  更新できないため、長い回答では今までどおり一瞬しか点灯しません
+  （`reply` は送信完了時にそれを取り消します）。
 - **プラットフォーム：Linux / macOS（POSIX）が対象で、Windows では一部しか動きません**：
   ドライバーロックなどのファイルロックは `fcntl` を必要としますが、ネイティブの
   Windows にはありません。ロックは縮退し、`ilink.py daemon` は起動を拒否します

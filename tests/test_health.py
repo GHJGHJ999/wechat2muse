@@ -266,5 +266,271 @@ class HealthTest(unittest.TestCase):
         self.assertIn("not parseable", out)
 
 
+class HealthScannerTest(unittest.TestCase):
+    """`QR login:` compares the account that scanned the code with the owner
+    allowlist. Information only, and the id itself is never printed."""
+
+    SCANNER = "scanner-account-1234@im.wechat"
+    OTHER = "somebody-else-5678@im.wechat"
+    IN_OWNER = "QR login: scanned by an owner account"
+    NOT_OWNER = ("QR login: scanned by an account that is not an owner "
+                 "(owner.json lists others)")
+
+    setUp = HealthTest.setUp
+
+    def write_owner(self, data):
+        with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
+            if isinstance(data, str):
+                f.write(data)
+            else:
+                json.dump(data, f)
+
+    def health(self, scanner="default"):
+        extra = {} if scanner is None else {
+            "ilink_user_id": self.SCANNER if scanner == "default" else scanner}
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600,
+                      **extra)
+        return run_health()
+
+    def test_the_scanner_is_the_owner(self):
+        self.write_owner({"owner_id": self.SCANNER,
+                          "owner_ids": [self.SCANNER]})
+        code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertIn(self.IN_OWNER, out)
+        self.assertNotIn("not an owner", out)
+
+    def test_the_scanner_is_one_of_several_owner_accounts(self):
+        self.write_owner({"owner_id": self.OTHER,
+                          "owner_ids": [self.OTHER, self.SCANNER]})
+        code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertIn(self.IN_OWNER, out)
+
+    def test_the_legacy_single_owner_id_counts(self):
+        self.write_owner({"owner_id": self.SCANNER})
+        self.assertIn(self.IN_OWNER, self.health()[1])
+
+    def test_the_owner_count_is_the_number_of_distinct_accounts(self):
+        self.write_owner({"owner_id": self.OTHER,
+                          "owner_ids": [self.OTHER, self.SCANNER]})
+        self.assertIn("owners: 2 allowlisted", self.health()[1])
+        # the primary account listed twice is still one account
+        self.write_owner({"owner_id": self.SCANNER,
+                          "owner_ids": [self.SCANNER]})
+        self.assertIn("owners: 1 allowlisted", self.health()[1])
+        os.remove(os.path.join(DATA_DIR, "owner.json"))
+        self.assertIn("owners: 0 allowlisted", self.health()[1])
+
+    def test_someone_else_is_the_owner_and_the_verdict_stays_ok(self):
+        self.write_owner({"owner_id": self.OTHER, "owner_ids": [self.OTHER]})
+        code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertIn(self.NOT_OWNER, out)
+        self.assertIn("verdict: OK", out)
+        self.assertNotIn("WARN:", out)
+
+    def test_neither_id_is_printed(self):
+        for owner in (self.SCANNER, self.OTHER):
+            with self.subTest(owner=owner):
+                self.write_owner({"owner_id": owner, "owner_ids": [owner]})
+                out = self.health()[1]
+                self.assertNotIn(self.SCANNER, out)
+                self.assertNotIn(self.OTHER, out)
+                self.assertNotIn("im.wechat", out)
+
+    def test_nothing_to_compare_without_an_owner(self):
+        # unbound: no owner.json at all, and an empty allowlist
+        self.assertNotIn("QR login", self.health()[1])
+        self.write_owner({"owner_ids": []})
+        self.assertNotIn("QR login", self.health()[1])
+
+    def test_nothing_to_compare_without_a_recorded_scanner(self):
+        self.write_owner({"owner_id": self.OTHER, "owner_ids": [self.OTHER]})
+        for scanner in (None, "", 5, ["x"]):
+            with self.subTest(scanner=scanner):
+                if scanner is None:
+                    code, out = self.health(scanner=None)
+                else:
+                    code, out = self.health(scanner=scanner)
+                self.assertEqual(code, 0)
+                self.assertNotIn("QR login", out)
+
+    def test_a_damaged_owner_file_is_the_existing_warning_only(self):
+        self.write_owner("{not json")
+        code, out = self.health()
+        self.assertEqual(code, 1)
+        self.assertIn("owners: CONFIG ERROR", out)
+        self.assertNotIn("QR login", out)
+
+
+class HealthSettingsTest(unittest.TestCase):
+    """The `api:` and `features:` lines: where calls go and what the opt-in
+    switches resolve to. Information only; the verdict never depends on them."""
+
+    SWITCHES = ("ILINK_CLIENT_IDENTITY", "ILINK_INSTANT_COMMANDS",
+                "ILINK_NOTIFY_LIFECYCLE", "ILINK_TYPING_KEEPALIVE",
+                "ILINK_TYPING_MAX_SECS", "ILINK_REPLY_TEXT_LIMIT",
+                "ILINK_USE_SESSION_BASEURL", "ILINK_HOST_ALLOW")
+    DEFAULT_FEATURES = ("features: client_identity=on instant_commands=off "
+                        "notify_lifecycle=off typing_keepalive=5s (max 300s) "
+                        "reply_limit=4000")
+
+    setUp = HealthTest.setUp
+
+    def health(self, env=None, base_url=None, **session):
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600,
+                      **session)
+        ilink._SESSION_BASEURL_CACHE = (None, None)
+        cleared = {k: v for k, v in os.environ.items()
+                   if k not in self.SWITCHES}
+        with mock.patch.dict(os.environ, cleared, clear=True):
+            os.environ.update(env or {})
+            with mock.patch.object(ilink, "BASE_URL",
+                                   base_url or ilink.DEFAULT_BASE_URL):
+                return run_health()
+
+    def line(self, out, prefix):
+        found = [ln for ln in out.splitlines() if ln.startswith(prefix)]
+        self.assertEqual(len(found), 1, (prefix, out))
+        return found[0]
+
+    def test_defaults(self):
+        code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.line(out, "features:"), self.DEFAULT_FEATURES)
+        self.assertEqual(self.line(out, "api:"),
+                         "api: https://ilinkai.weixin.qq.com")
+
+    def test_each_switch_shows_in_its_own_place(self):
+        # One switch at a time, so a line that ignored its variable (or read
+        # another one) cannot pass by luck.
+        cases = [
+            ({"ILINK_CLIENT_IDENTITY": "0"},
+             self.DEFAULT_FEATURES.replace("client_identity=on",
+                                           "client_identity=off")),
+            ({"ILINK_INSTANT_COMMANDS": "1"},
+             self.DEFAULT_FEATURES.replace("instant_commands=off",
+                                           "instant_commands=on")),
+            ({"ILINK_NOTIFY_LIFECYCLE": "yes"},
+             self.DEFAULT_FEATURES.replace("notify_lifecycle=off",
+                                           "notify_lifecycle=on")),
+            ({"ILINK_TYPING_KEEPALIVE": "0"},
+             self.DEFAULT_FEATURES.replace("5s (max 300s)", "off")),
+            ({"ILINK_TYPING_KEEPALIVE": "10", "ILINK_TYPING_MAX_SECS": "60"},
+             self.DEFAULT_FEATURES.replace("5s (max 300s)", "10s (max 60s)")),
+            ({"ILINK_REPLY_TEXT_LIMIT": "1000"},
+             self.DEFAULT_FEATURES.replace("reply_limit=4000",
+                                           "reply_limit=1000")),
+        ]
+        for env, expected in cases:
+            with self.subTest(env=env):
+                code, out = self.health(env)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.line(out, "features:"), expected)
+
+    def test_values_are_the_ones_the_commands_use(self):
+        # The line must report what the code acts on, not a second parse of
+        # the variables: out-of-range values show their clamped result.
+        code, out = self.health({"ILINK_REPLY_TEXT_LIMIT": "5",
+                                 "ILINK_TYPING_KEEPALIVE": "999"})
+        self.assertEqual(code, 0)
+        features = self.line(out, "features:")
+        self.assertIn("reply_limit=500", features)
+        self.assertIn("typing_keepalive=60s", features)
+
+    def test_notify_switch_is_one_decision_for_health_and_the_daemon(self):
+        # (the notification itself is stubbed: this is about the decision)
+        for value in ("1", "true", "YES", " on ", "0", "", "no", "2"):
+            with self.subTest(value=value):
+                with mock.patch.dict(os.environ,
+                                     {"ILINK_NOTIFY_LIFECYCLE": value}), \
+                        mock.patch.object(ilink, "_do_notify",
+                                          return_value=(True, "NOTIFY_OK")):
+                    enabled = ilink._notify_lifecycle_enabled()
+                    started = ilink._daemon_notify_lifecycle(STATE_DIR, "start")
+                    if started is not None:
+                        started.join(5)  # while the stub is still in place
+                self.assertEqual(started is not None, enabled)
+                self.assertEqual(
+                    enabled, value.strip().lower() in ("1", "true", "yes", "on"))
+
+    def test_the_lines_never_change_the_verdict(self):
+        # Everything on changes nothing about the exit code ...
+        everything = {"ILINK_INSTANT_COMMANDS": "1",
+                      "ILINK_NOTIFY_LIFECYCLE": "1",
+                      "ILINK_CLIENT_IDENTITY": "0"}
+        self.assertEqual(self.health(everything)[0], 0)
+        # ... and a real warning stays a warning, with the lines still there.
+        with open(os.path.join(STATE_DIR, "ilink-pending.json"), "w") as f:
+            f.write("{not json")
+        code, out = self.health(everything)
+        self.assertEqual(code, 1)
+        self.assertIn("verdict: WARNINGS", out)
+        self.assertIn("features:", out)
+        self.assertNotIn("WARN: features", out)
+        self.assertNotIn("WARN: api", out)
+
+    def test_a_failure_while_describing_the_settings_costs_nothing(self):
+        with mock.patch.object(ilink, "_health_settings_lines",
+                               side_effect=RuntimeError("boom")):
+            code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertIn("verdict: OK", out)
+        self.assertNotIn("features:", out)
+        self.assertNotIn("boom", out)
+
+    def test_api_line_names_the_login_host_when_it_is_used(self):
+        code, out = self.health(baseurl="https://sh.ilinkai.weixin.qq.com")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.line(out, "api:"),
+            "api: https://sh.ilinkai.weixin.qq.com (from the login)")
+
+    def test_api_line_says_so_when_the_saved_host_is_refused(self):
+        for bad in ("http://ilinkai.weixin.qq.com", "https://evil.example",
+                    "https://ilinkai.weixin.qq.com.evil.net",
+                    "https://user:pw@ilinkai.weixin.qq.com",
+                    "https://ilinkai.weixin.qq.com:8443", "garbage"):
+            with self.subTest(saved=bad):
+                code, out = self.health(baseurl=bad)
+                self.assertEqual(code, 0)
+                self.assertEqual(
+                    self.line(out, "api:"),
+                    "api: https://ilinkai.weixin.qq.com (saved baseurl refused)")
+
+    def test_api_line_for_the_default_host_saved_by_the_login_is_plain(self):
+        code, out = self.health(baseurl="https://ilinkai.weixin.qq.com")
+        self.assertEqual(self.line(out, "api:"),
+                         "api: https://ilinkai.weixin.qq.com")
+
+    def test_api_line_when_the_login_host_is_switched_off(self):
+        code, out = self.health({"ILINK_USE_SESSION_BASEURL": "0"},
+                                baseurl="https://sh.ilinkai.weixin.qq.com")
+        self.assertEqual(
+            self.line(out, "api:"),
+            "api: https://ilinkai.weixin.qq.com (session baseurl switched off)")
+        # nothing saved, nothing to say about it
+        code, out = self.health({"ILINK_USE_SESSION_BASEURL": "0"})
+        self.assertEqual(self.line(out, "api:"),
+                         "api: https://ilinkai.weixin.qq.com")
+
+    def test_api_line_for_an_operator_override_never_prints_credentials(self):
+        code, out = self.health(
+            base_url="http://user:hunter2@127.0.0.1:9999/some/path?k=secret")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.line(out, "api:"),
+                         "api: http://127.0.0.1:9999 (ILINK_BASE_URL)")
+        for needle in ("hunter2", "user:", "secret", "/some/path"):
+            self.assertNotIn(needle, out)
+
+    def test_an_unparseable_override_prints_nothing_of_it(self):
+        self.assertEqual(ilink._origin_for_display("http://[::1"), "(unreadable)")
+        self.assertEqual(ilink._origin_for_display("http://h:99999"),
+                         "(unreadable)")
+        self.assertEqual(ilink._origin_for_display("https://a.b:8443/x?y#z"),
+                         "https://a.b:8443")
+
+
 if __name__ == "__main__":
     unittest.main()

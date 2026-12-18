@@ -40,18 +40,31 @@ WeChat user ──message──> iLink server
   it does a **pre-send re-check** — after composing a reply, right before
   sending, it looks at the queue once more. Anything new is merged in and
   the reply is re-composed against the newest context, so exactly one
-  reply goes out per burst.
+  reply goes out per burst. Since 1.5 the worker can let
+  `ilink.py reply <owner_id> --key <message_id>` do the re-check itself: it
+  looks at the pending queue right before the first bubble leaves and exits
+  with code 4 (`REPLY_STALE`, nothing sent) when newer messages are
+  waiting. It also sends all bubbles from one process over one connection
+  and stops the typing indicator when done (see `AGENTS.md`).
 - **Instant "typing…"**: the moment a batch lands on disk, the script
   verifies the sender is the owner and lights the typing indicator right
   away, instead of waiting for the worker's cold start; the worker's own
-  typing calls are just keep-alive refreshes.
+  typing calls are just keep-alive refreshes. With the resident daemon
+  (hybrid mode) the bridge itself repeats it every 5 seconds
+  (`ILINK_TYPING_KEEPALIVE`) for as long as a batch is waiting or claimed,
+  up to `ILINK_TYPING_MAX_SECS` (default 300) — the worker does not have to.
+  A hook-only deployment has no resident process to do that.
 - **Warm wait (no cold start mid-conversation)**: after replying, the
   worker runs `ilink-warm-wait.sh` (default 180s idle window, 30-minute
   session cap) instead of exiting. The waiter heartbeats a warm marker
   (`ilink-warm.json`); while it is fresh the script lands new batches
   without waking a second worker, and the warm worker claims them
-  within seconds and replies without re-reading context. A stale
-  heartbeat (dead worker) re-arms normal waking automatically.
+  within a quarter of a second and replies without re-reading context
+  (the queue is checked every `ILINK_WARM_POLL` seconds, default 0.25 —
+  it used to be up to 5 — while the marker is refreshed every
+  `ILINK_WARM_HEARTBEAT` seconds, default 5; the hook treats a marker as
+  dead after 45). A stale heartbeat (dead worker) re-arms normal waking
+  automatically.
 - **Token expiry nags once**: when the script sees `TOKEN_EXPIRED` it
   creates a `rescan_notified` marker and wakes the agent to ask the user
   to re-scan; while the marker exists, it never nags again.
@@ -78,7 +91,10 @@ WeChat user ──message──> iLink server
 - **Hybrid (`ilink.py daemon` + this script, split roles)**: where hook
   scheduling gets throttled, a resident daemon can own polling — it
   only polls, lands batches, lights typing and commits the cursor
-  (never wakes the worker, never replies). This script skips polling
+  (never wakes the worker, never replies; besides that it keeps the typing
+  indicator lit, and — only when switched on — answers `/ping`, `/status`,
+  `/help` and `/echo` itself and sends `notifystart` / `notifystop`, see
+  `docs/PROTOCOL.md`). This script skips polling
   while the daemon heartbeat is fresh (<60s) and only does
   wake/alert/self-check; it takes over polling for a round when the
   driver lock is free (daemon dead), and only alerts `daemon_stale`

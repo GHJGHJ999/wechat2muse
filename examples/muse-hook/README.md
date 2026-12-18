@@ -42,12 +42,21 @@
 - **连发合并**：用户连发几条时 iLink 会拆成多个响应。worker 不做固定
   等待，而是**发送前复查**：回复组织好、真正发出之前再看一眼队列，
   有新消息就合并进来、按最新上下文重新组织回复，最后只回一条。
+  1.5 起这次复查可以交给 `ilink.py reply <owner_id> --key <message_id>`：
+  它在第一个气泡发出前自己看一眼 pending 队列，有新消息就以退出码 4
+  （`REPLY_STALE`，什么都没发）退出；同时一个进程、一条连接发完所有气泡，
+  发完自动取消“正在输入”（详见 `AGENTS.md`）。
 - **"正在输入"秒亮**：消息落盘那一刻，脚本核对发信人是主人后立即点亮
-  typing 指示，不等 worker 冷启动；worker 侧的点亮只作续期。
+  typing 指示，不等 worker 冷启动；worker 侧的点亮只作续期。有 daemon
+  常驻（Hybrid 模式）时，桥自己每 5 秒续一次（`ILINK_TYPING_KEEPALIVE`），
+  只要这批消息还在排队或被认领就一直续，上限 `ILINK_TYPING_MAX_SECS`
+  （默认 300 秒），不用 worker 操心；纯 hook 模式没有常驻进程，做不到。
 - **回复后守候（连聊免冷启动）**：worker 回复完不立刻退出，而是运行
   `ilink-warm-wait.sh` 守候（默认空闲 180 秒、连聊总上限 1800 秒）：它
   维护热态标记 `ilink-warm.json`（心跳），守候期内新消息由它第一时间
-  发现、worker 跳过上下文重读直接回复；脚本侧看到心跳新鲜的标记就不
+  发现（1.5 起每 `ILINK_WARM_POLL` 秒看一次队列，默认 0.25，原来最慢 5 秒；
+  标记心跳仍是每 `ILINK_WARM_HEARTBEAT` 秒刷一次，默认 5，hook 超过 45 秒
+  没刷就当它死了）、worker 跳过上下文重读直接回复；脚本侧看到心跳新鲜的标记就不
   再重复 wake。标记心跳过期（worker 已死）脚本自动恢复正常 wake，
   自愈。空闲满 180 秒无人说话，worker 才安静退出。
 - **token 过期只通知一次**：脚本发现 `TOKEN_EXPIRED` 时创建
@@ -68,7 +77,7 @@
 
 - **共享驱动锁**：本脚本每轮在单实例锁之外，还会非阻塞尝试状态目录下的 `ilink-driver.lock`；拿不到说明 `daemon.py` 在跑，本轮安静退出（不 touch 心跳、不 poll、不 wake）。反过来，`daemon.py` 启动时若本脚本的心跳新鲜也会拒绝启动。先跑起来的驱动赢，后到的让路——“hook 与 daemon 二选一”不再只是一句文档。
 - **两把锁分工不同**：`ilink-watch.lock` 防 hook 自己重叠，`ilink-driver.lock` 防 hook 与 daemon 互抢；两个驱动必须指向同一个状态目录，锁才共享。
-- **Hybrid（`ilink.py daemon` + 本脚本分工）**：hook 调度会被压住的环境可以让 daemon 常驻轮询——daemon 只做轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息），本脚本见 daemon 心跳新鲜（<60 秒）就跳过拉消息、只干唤醒/告警/自检；daemon 死了（锁空闲）本轮自动接管拉消息；daemon 占着锁但心跳过期时只告警 `daemon_stale`、不接管。daemon 的启动门禁只有锁（没有 hook 心跳门禁）。keeper（`ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起服务，pending 积压超 60 秒无人认领、且无 warm worker 时经 cron 输出告警。回滚就是停 daemon（`systemctl stop ilink-daemon`）+ 撤分发器，本脚本下一轮自动恢复拉消息。
+- **Hybrid（`ilink.py daemon` + 本脚本分工）**：hook 调度会被压住的环境可以让 daemon 常驻轮询——daemon 只做轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息；此外它还会续亮 typing，并且只在开启时才自己回 `/ping` `/status` `/help` `/echo`、发 `notifystart` / `notifystop`，见 `docs/PROTOCOL.md`），本脚本见 daemon 心跳新鲜（<60 秒）就跳过拉消息、只干唤醒/告警/自检；daemon 死了（锁空闲）本轮自动接管拉消息；daemon 占着锁但心跳过期时只告警 `daemon_stale`、不接管。daemon 的启动门禁只有锁（没有 hook 心跳门禁）。keeper（`ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起服务，pending 积压超 60 秒无人认领、且无 warm worker 时经 cron 输出告警。回滚就是停 daemon（`systemctl stop ilink-daemon`）+ 撤分发器，本脚本下一轮自动恢复拉消息。
 - **维护任务分发（`ilink-dispatch.sh`，cron 每 2 分钟）**：桥的 8 个
   维护定时任务（keeper、pending 看门狗、warm-typing、存活看门狗、
   提醒巡查、快照、事件合并、chatlog 轮转）并成一个 cron 入口，本脚本

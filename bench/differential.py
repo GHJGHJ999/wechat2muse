@@ -26,6 +26,15 @@ hidden.
 
 Whatever still differs is either a regression (fix it) or a deliberate
 change (list it in ALLOWED with the reason). A diff is never waved away.
+
+Release 1.5 adds protocol features (client identity headers and base_info,
+error classes, health lines, a typing keepalive). The harness is meant to
+be run twice: as is, and with ILINK_CLIENT_IDENTITY=0 in the environment.
+The identity entries of the allow-list (IDENTITY_ALLOWED) are honoured only
+in the first run; in the second the kill switch has to remove every trace
+of the identity (headers and base_info) - what is still allowed there are
+the non-identity changes (health lines, one daemon log line, poll error
+classes, the 1.4 keep-alive pool).
 """
 import argparse
 import base64
@@ -78,7 +87,74 @@ ALLOWED = [
     ("corrupt_state", r'^[-+]\s+"WARNING: (corrupt )?quote cache .*treating as empty',
      "a damaged legacy quote cache is reported once per run instead of once "
      "per access; behaviour (treated as empty, poll continues) is identical"),
+
+    # Visible since the harness compares request headers (1.5); the
+    # difference itself is the 1.4 rewrite's keep-alive connection pool.
+    (".", r'^-\s+"connection": "close",?$',
+     "the rewrite reuses one HTTP/1.1 connection per process (keep-alive "
+     "pool) instead of opening one per request, so it no longer sends "
+     "urllib's `Connection: close` header"),
+    (".", r'^\+\s+"connection": "-",?$', "same: the header is absent"),
+
+    # ---- 1.5, the protocol work (docs/PROTOCOL.md). Each entry is a
+    # deliberate addition that a unit test pins; none changes what an
+    # existing command sends, stores or decides apart from the client
+    # identity (IDENTITY_ALLOWED, below) and the entries here.
+    (".", r'^\+\s+"api: http://127\.0\.0\.1:<PORT> \(ILINK_BASE_URL\)",?$',
+     "health gained an informational `api:` line (scheme, host and port "
+     "only - never credentials, path or query); verdict and exit code "
+     "are unchanged"),
+    (".", r'^\+\s+"features: client_identity=(on|off) instant_commands=off '
+          r'notify_lifecycle=off typing_keepalive=(5s \(max 300s\)|off) '
+          r'reply_limit=4000",?$',
+     "health gained an informational `features:` line naming the 1.5 "
+     "switches (defaults only: the harness sets none of them besides "
+     "ILINK_CLIENT_IDENTITY); verdict and exit code are unchanged"),
+    ("daemon_once",
+     r'^\+\s+"\[<TS>\] TYPING_KEEPALIVE: (off|every 5s, at most 300s per batch)",?$',
+     "the daemon logs its typing-keepalive setting once per start"),
+    ("daemon_once", r'^-\s+"\[<TS>\] received 1 message\(s\)",?$',
+     "consequence of the previous entry: the daemon log is capped at 500 "
+     "lines, so every extra start line evicts one of the oldest "
+     "`received 1 message(s)` lines (the counts of + and - lines match)"),
+    ("poll_commit",
+     r'^[-+]\s+"POLL_ERROR:((reset|http_[0-9]+): )?'
+     r'(Remote end closed connection without response'
+     r'|HTTP Error [0-9]+: Internal Server Error)",?$',
+     "poll failures are classified: the marker text starts with a short "
+     "kind (reset: / http_500: / dns: / timeout: ...) before the same "
+     "words; marker name, exit code and cursor handling are unchanged"),
 ]
+
+# The client identity (1.5) is switchable: ILINK_CLIENT_IDENTITY=0 restores
+# the old wire format exactly. These entries are therefore honoured ONLY
+# while the switch is on; with it exported as 0 they are dropped, so any
+# identity line that still differs is reported as the regression it would
+# be - that is what makes the second run a proof and not a formality.
+IDENTITY_ALLOWED = [
+    (".", r'^-\s+"channel_version": "2\.4\.10"$',
+     "client identity: base_info.channel_version keeps the protocol's own "
+     "2.4.10 and appends the bridge name and version"),
+    (".", r'^\+\s+"channel_version": "2\.4\.10/wechat2muse-[0-9]+\.[0-9]+\.[0-9]+"$',
+     "client identity: see the previous entry"),
+    (".", r'^\+\s+"bot_agent": "wechat2muse/[0-9]+\.[0-9]+\.[0-9]+",$',
+     "client identity: base_info.bot_agent names the bridge"),
+    (".", r'^-\s+"identity": "absent",?$',
+     "client identity: the original sends neither iLink-App-Id nor "
+     "iLink-App-ClientVersion"),
+    (".", r'^\+\s+"identity": "declared",?$',
+     "client identity: iLink-App-Id is the constant `bot` and "
+     "iLink-App-ClientVersion is 2.4.10 packed as 0x0002040A = 132106, "
+     "written in decimal (any other value is reported verbatim and "
+     "is not documented)"),
+]
+
+
+def allowed_rules():
+    """ALLOWED, plus IDENTITY_ALLOWED unless this run has the identity
+    kill switch (ILINK_CLIENT_IDENTITY=0) exported."""
+    off = os.environ.get("ILINK_CLIENT_IDENTITY", "1").strip() == "0"
+    return ALLOWED if off else ALLOWED + IDENTITY_ALLOWED
 
 
 # ----------------------------------------------------------- normalisation
@@ -88,6 +164,20 @@ TMP_RE = re.compile(r"\.tmp-[A-Za-z0-9_.-]+")
 EPOCH_RE = re.compile(r"(?<![0-9])(1[5-9][0-9]{8}|2[0-4][0-9]{8})(?![0-9])")
 MEDIA_NAME_RE = re.compile(r"[0-9]{10}_[0-9a-f]{6}\.")
 LOG_TS_RE = re.compile(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]")
+AGE_RE = re.compile(r"\b\d+[smhd] (old|ago)\b")
+# Whole words only: the usage line is `(commands: a b c ...)`.
+USAGE_NEW_COMMANDS = re.compile(r" (?:ledger-dump|login-pin|reply|notify)(?=[ )])")
+# Request headers whose VALUE is fixed by the protocol: compared verbatim.
+HEADER_VALUES = ("content-type", "authorizationtype")
+# Headers that are summarised on one line each instead of listed by name, so
+# a documented difference is a single, self-contained -/+ pair that a diff
+# cannot misalign (names in a list of near-identical requests can be):
+#   connection - the value, or "-" when the header is absent;
+#   identity   - the pair iLink-App-Id / iLink-App-ClientVersion: "absent",
+#                "declared" (exactly `bot` and 2.4.10 packed as 0x0002040A),
+#                or the odd values themselves.
+HEADER_SUMMARISED = ("connection", "ilink-app-id", "ilink-app-clientversion")
+IDENTITY_DECLARED = ("bot", "132106")
 KEEP_HEX = {"rawfilemd5", "md5", "text_hash", "sha256", "plain_sha256",
             "cipher_md5", "sha"}
 SECRET_KEYS = {"aeskey", "aes_key", "filekey", "encrypt_query_param",
@@ -116,13 +206,18 @@ class Norm:
         if not keep_hex:
             s = HEX32_RE.sub(lambda m: self.ph("H", m.group(0)), s)
         if s.startswith("usage: ilink.py <command>"):
-            # ledger-dump is the one command the rewrite adds (the old
-            # release has no SQLite ledger to dump); the usage line is
-            # compared without it.
-            s = s.replace(" ledger-dump", "")
+            # Commands the original release does not have: ledger-dump
+            # (the old release has no SQLite ledger to dump) and, from 1.5,
+            # login-pin / reply / notify. The usage line is compared
+            # without those words, token by token, nothing else is dropped.
+            s = USAGE_NEW_COMMANDS.sub("", s)
         s = TMP_RE.sub(".tmp-<P>", s)
         s = MEDIA_NAME_RE.sub("<T>_<R>.", s)
         s = LOG_TS_RE.sub("[<TS>]", s)
+        # Ages ("0s old", "(1s ago)") are the wall clock minus a timestamp:
+        # clock-dependent by construction. Under load a second boundary
+        # falls between two commands in one tree and not in the other.
+        s = AGE_RE.sub("<AGE> \\1", s)
         s = s.replace(f"127.0.0.1:{r.srv.port}", "127.0.0.1:<PORT>")
         return EPOCH_RE.sub("<T>", s)
 
@@ -171,10 +266,26 @@ class Norm:
                 pass
         return [self.text(ln) for ln in raw.splitlines()]
 
-    def wire(self, entry):
+    def wire(self, entry, headers=None):
         path, auth, body = entry
         out = {"path": path,
                "auth": "ok" if auth == f"Bearer {TOKEN}" else repr(auth)}
+        if headers is not None:
+            # Every header NAME, plus the values that are fixed by the
+            # protocol. Everything else (host, content-length, the random
+            # X-WECHAT-UIN, the bearer token) is random or already covered.
+            ident = (headers.get("ilink-app-id"),
+                     headers.get("ilink-app-clientversion"))
+            if ident == (None, None):
+                ident = "absent"
+            elif ident == IDENTITY_DECLARED:
+                ident = "declared"
+            out["headers"] = dict(
+                {k: headers[k] for k in HEADER_VALUES if k in headers},
+                connection=headers.get("connection", "-"),
+                identity=ident,
+                names=sorted(k for k in headers
+                             if k not in HEADER_VALUES + HEADER_SUMMARISED))
         if isinstance(body, (bytes, bytearray)):
             try:
                 out["body"] = self.obj(json.loads(body))
@@ -227,6 +338,13 @@ def aes_encrypt(data, key):
 INTERNAL = [re.compile(p) for p in (
     r"(^|/)send_ledger\.(db|db-wal|db-shm|json|json\.migrated)$",
     r"(^|/)quote_cache\.(db|db-wal|db-shm|json|json\.migrated)$",
+)]
+
+# State files the original release never had: nothing in it reads or writes
+# them, so there is nothing to compare (tests/test_typing_keepalive.py pins
+# the format and lifecycle of the 1.5 typing-session record).
+NEW_STATE = [re.compile(p) for p in (
+    r"(^|/)typing_session\.json$",
 )]
 
 
@@ -308,6 +426,7 @@ class Run:
         t0 = len(self.srv.trace)
         res = self._run(args, stdin, env, timeout)
         wire = self.srv.trace[t0:]
+        hdrs = self.srv.htrace[t0:t0 + len(wire)]
         self.wire_total += len(wire)
         shown = []
         for a in args:
@@ -321,7 +440,7 @@ class Run:
                  "rc": res.rc,
                  "stdout": self.norm.stream(res.out),
                  "stderr": self.norm.stream(res.err),
-                 "wire": [self.norm.wire(w) for w in wire]}
+                 "wire": [self.norm.wire(w, h) for w, h in zip(wire, hdrs)]}
         if isinstance(stdin, bytes):
             entry["stdin"] = (f"<{len(stdin)} bytes sha="
                               f"{hashlib.sha256(stdin).hexdigest()[:10]}>")
@@ -468,7 +587,7 @@ class Run:
                 for f in sorted(files):
                     full = os.path.join(dirpath, f)
                     rel = os.path.relpath(full, base).replace(os.sep, "/")
-                    if any(p.search(rel) for p in INTERNAL):
+                    if any(p.search(rel) for p in INTERNAL + NEW_STATE):
                         continue
                     if rel.startswith("media/"):
                         # Names are random by design; the multiset of
@@ -1567,6 +1686,34 @@ def render(log):
     return lines
 
 
+def exact_diff(a, b, fromfile, tofile, n=2):
+    """difflib.unified_diff with autojunk OFF. By default any line that
+    makes up more than 1% of a long transcript (every request carries a
+    `"content-type": "application/json",` line) counts as junk and cannot
+    anchor a match, so one inserted line turns into a block of unrelated
+    -/+ pairs and the ALLOWED line patterns stop lining up with it."""
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    started = False
+    for group in sm.get_grouped_opcodes(n):
+        if not started:
+            started = True
+            yield f"--- {fromfile}"
+            yield f"+++ {tofile}"
+        i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        yield f"@@ -{i1 + 1},{i2 - i1} +{j1 + 1},{j2 - j1} @@"
+        for tag, a1, a2, b1, b2 in group:
+            if tag == "equal":
+                for ln in a[a1:a2]:
+                    yield " " + ln
+                continue
+            if tag in ("replace", "delete"):
+                for ln in a[a1:a2]:
+                    yield "-" + ln
+            if tag in ("replace", "insert"):
+                for ln in b[b1:b2]:
+                    yield "+" + ln
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--oracle", required=True)
@@ -1618,13 +1765,12 @@ def main():
                 print(f"OK    {name:18s} steps={len(la):3d} wire={wa:3d} "
                       f"(oracle {ta:5.1f}s, new {tb:5.1f}s)")
                 continue
-            diff = list(difflib.unified_diff(ra, rb, "oracle", "new", n=2,
-                                             lineterm=""))
+            diff = list(exact_diff(ra, rb, "oracle", "new", n=2))
             body = [d for d in diff if d[:1] in "+-"
                     and not d.startswith(("+++", "---"))]
             documented = [d for d in body if any(
                 re.search(s, name) and re.search(p, d)
-                for s, p, _why in ALLOWED)]
+                for s, p, _why in allowed_rules())]
             if len(documented) == len(body):
                 print(f"OK*   {name:18s} {len(body)} documented difference(s)")
                 continue

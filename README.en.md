@@ -77,7 +77,9 @@ keeps a stranger from talking their way onto the allowlist.
   (two enum/encoding mismatches); they are documented in code comments
 - **"Typing…" indicator** — lights up while a reply is being composed
   (`getconfig` for a `typing_ticket` + `sendtyping` to toggle it, ticket
-  cached for 9 minutes), so the user can see the bot is alive
+  cached for 9 minutes; in daemon mode it is refreshed every 5 s until
+  the batch is done, up to 5 minutes, instead of flashing once), so the
+  user can see the bot is alive
 - **Proactive push** — undocumented, but `sendmessage` with a cached
   `context_token` can message the user first (with a no-token fallback
   retry if the cached token is stale)
@@ -135,6 +137,30 @@ keeps a stranger from talking their way onto the allowlist.
   killed at any write point never loses or repeats a reply. Numbers —
   and the plain truth about where 100× was not reached — are in
   "Performance and reliability (1.4)" below
+- **Closer to the official client (1.5)** — every request carries the
+  identity the official client declares (`iLink-App-Id` /
+  `iLink-App-ClientVersion` headers, `base_info.bot_agent`); QR login
+  follows the official flow (POST for the code, the verification digits
+  the phone shows, cross-data-centre redirects, "already bound"); the host
+  the login returned is used for later calls (domain-allowlisted).
+  `ilink.py login --new` fetches the code and waits for the scan in one
+  command, so an agent whose output is a pipe can log in. Which parts are
+  official behaviour, which are this project's extensions and which are
+  unverified on a real device: [`docs/PROTOCOL.md`](docs/PROTOCOL.md)
+- **One command per answer (1.5)** — `ilink.py reply`: several bubbles,
+  text mixed with images / files, one process and one connection, the
+  queue re-checked by the command itself (newer messages → exit 4, so
+  Muse merges and answers again), the typing indicator stopped at the
+  end; re-running after a crash never duplicates. Long text is cut the way
+  the official client does (4000 characters per message, counted in UTF-16
+  units) at paragraph and sentence boundaries, with code fences closed and
+  reopened across a cut
+- **Faster follow-ups, optional instant commands (1.5)** — a warm worker
+  looks at the queue every 0.25 s (it used to take up to 5 s); optional
+  `/ping`, `/status`, `/help` and `/echo` are answered by the bridge
+  itself — no worker woken, no tokens spent, so the channel can be checked
+  while Muse is busy or down (off by default; see section "1.5" below and
+  "Known limitations")
 - **Human-like replies, polished** — replies read like a human texting:
   long sentences are broken into short ones, conclusion first, then
   detail, in plain words with no template phrasing; content that
@@ -266,6 +292,76 @@ cron anchor.
 
 Details: `examples/muse-hook/README.md` and `AGENTS.md` §2, §2.5, §4.
 
+## 1.5: closer to the official client, better for talking to Muse
+
+1.5 does two things: it **brings the bridge's wire behaviour closer to
+Tencent's official client** (`Tencent/openclaw-weixin`), and it **smooths the
+path "you message → Muse works → it answers"**. The item-by-item table of
+what is official behaviour, what is this project's extension and what is
+unverified on a real device is in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+
+**What you notice**
+
+| You notice | How |
+|---|---|
+| Follow-ups are picked up sooner | a warm worker looks at the queue every 0.25 s (it used to take up to 5 s); `reply` sends all bubbles from one process over one connection |
+| "Typing…" no longer flashes once and dies | the daemon refreshes it every 5 s until the batch is done (up to 5 minutes, then it cancels it) |
+| Long answers are neither cut off nor refused | `reply` cuts at the official client's 4000 characters per message (UTF-16 units), at paragraph and sentence boundaries; a fenced code block that spans a cut is closed and reopened |
+| No answers to a stale question | `reply` re-checks the queue itself before sending; newer messages mean exit code 4 and Muse merges and answers again |
+| The channel can be checked while Muse is busy or down | optional `/ping`, `/status`, `/help`, `/echo`: the bridge answers, no worker is woken, no tokens spent |
+
+**Wire conformance**: every request carries the identity the official client
+declares (`iLink-App-Id`, `iLink-App-ClientVersion`, `base_info.bot_agent`;
+`ILINK_CLIENT_IDENTITY=0` restores the pre-1.5 wire format); QR login follows
+the official flow (POST for the code, the digits the phone shows, redirects
+to another data centre, "already bound"); the host the login returned is
+used for later calls (domain-allowlisted); `-14` counts in any of `ret` /
+`errcode` / `code`; the official `notifystart` / `notifystop` exist.
+
+**New commands**
+
+```bash
+python3 ilink.py login --new         # one command: print the QR image path, then wait for the scan (works on a pipe)
+python3 ilink.py login-pin <digits>  # when the phone shows digits: hand them to the waiting login
+python3 ilink.py reply <owner_id> --key <message_id> <<'EOF'   # answer in one go: several bubbles, text + media
+first part
+<<<bubble>>>
+second part
+<<<image:/path/to/chart.png>>>
+EOF
+python3 ilink.py notify start|stop   # send the official start/stop notification by hand (best effort)
+python3 ilink.py health              # now also prints api: / features: / QR login: lines (verdict unchanged)
+```
+
+**New switches** (all optional)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ILINK_INSTANT_COMMANDS` | off | `1` enables `/ping` `/status` `/help` `/echo` |
+| `ILINK_TYPING_KEEPALIVE` / `ILINK_TYPING_MAX_SECS` | 5 / 300 | seconds between indicator refreshes (2–60, `0` / `off` disables) / longest one batch keeps it lit |
+| `ILINK_REPLY_TEXT_LIMIT` | 4000 | longest text bubble `reply` sends (500–20000, UTF-16 units) |
+| `ILINK_NOTIFY_LIFECYCLE` | off | `1` makes the daemon send `notifystart` / `notifystop` |
+| `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | seconds between queue checks / marker refreshes of a warm worker |
+| `ILINK_CLIENT_IDENTITY` | on | `0` restores the pre-1.5 wire format |
+
+**The plain truth**: all of 1.5's new wire behaviour was tested **against a
+scripted fake server only — never the real iLink server**. Official behaviour
+was implemented from Tencent's documentation and source; how the server
+reacts to text over 4000 characters, to `notifystart` / `notifystop` and to a
+refreshed "typing…" is only knowable on a real device. The end of
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) has a six-step device checklist, and
+every item has an off switch. On testing: the full suite (1,385 tests) passes
+on Python 3.10 through 3.13; each new feature was also mutation-tested (over
+300 defects injected into `ilink.py`, each confirmed to fail at least one
+test); and the differential harness described under "How it was verified" now
+compares request headers too and was run against both the original 1.3.3 and
+1.4.0, with the client identity on and with `ILINK_CLIENT_IDENTITY=0` — in the
+second run the old wire format is back, and a deliberately leaking switch
+turns that run red. The crash campaign (`bench/chaos.py`) was run again on
+the 1.5 tree with a new scenario that kills `reply` at each of its 68 crash
+points: 244 crash points in all, plus three 200-message SIGKILL storms, and
+not one reply lost or repeated.
+
 ## Performance and reliability (1.4)
 
 1.4 went through the bridge's foundations again: state storage, the network
@@ -396,7 +492,11 @@ excuses invented:
   against 1.3.3 and 1.4, comparing stdout, exit codes, the request sequence
   on the wire and the state left on disk: of 19 scenarios, 17 are
   byte-identical and 2 differ only in documented, reasoned ways (the
-  `ALLOWED` list, one reason per line). In the hostile-input scenario 1.3.3
+  `ALLOWED` list, one reason per line) — that was the comparison when 1.4
+  shipped; from 1.5 on the harness also compares request headers, which
+  shows one more documented 1.4 difference (the keep-alive pool no longer
+  sends urllib's `Connection: close`), and the 1.5 runs are described in
+  the 1.5 section above. In the hostile-input scenario 1.3.3
   breaks the contract in 32 of 53 steps (a traceback, silently dropped data,
   no audit line…); 1.4 in none.
 - **Crash testing** (`bench/chaos.py`): the command is killed at every crash
@@ -422,9 +522,13 @@ How to run these harnesses, and the house rules for them, are in
 ```bash
 pip install -r requirements.txt
 
-# 1. QR login (prints a QR image path; scan it with WeChat)
-python3 ilink.py qrcode
-python3 ilink.py login <qrcode-id>     # session saved to data/session.json
+# 1. QR login, in one command: prints a QR image path (scan it with
+#    WeChat), then waits for the scan. If the phone shows verification
+#    digits, hand them over with `ilink.py login-pin <digits>`.
+python3 ilink.py login --new           # session saved to data/session.json
+#    The old two steps, `qrcode` + `login <qrcode-id>`, still work, but
+#    `qrcode` prints only a prefix of the id when its output is piped (the
+#    id is a login credential, on purpose) — use --new in scripts.
 
 # 2. Bind the owner (required): open the 10-minute binding window, then
 #    send the bot any message. The first sender becomes the Owner and
@@ -461,8 +565,7 @@ AGENTS.md route above — no Docker needed, and Muse sandboxes usually
 don't have Docker anyway.) Session and media persist in the `./data` volume:
 
 ```bash
-docker compose run --rm bot python3 ilink.py qrcode        # QR login, once
-docker compose run --rm bot python3 ilink.py login <qrcode-id>
+docker compose run --rm bot python3 ilink.py login --new   # QR login, once
 docker compose run --rm bot python3 ilink.py bind          # message the bot within 10 min to bind the owner
 docker compose up -d                                       # --echo by default
 ```
@@ -470,11 +573,15 @@ docker compose up -d                                       # --echo by default
 Command cheat sheet:
 
 ```bash
+python3 ilink.py login --new [wait_secs]                # log in in one command: QR image, then wait for the scan (default 300 s)
+python3 ilink.py login-pin <digits>                     # hand the digits the phone shows to a waiting login
 python3 ilink.py bind                                   # bind the owner (10-min window, first sender wins)
 python3 ilink.py poll                                   # fetch one round of new messages (JSON)
+python3 ilink.py reply <user_id> --key <id> -           # answer in several bubbles at once (body via stdin; `<<<bubble>>>` splits, `<<<image:PATH>>>` sends a picture)
 python3 ilink.py send <user_id> <context_token> -       # reply (body via stdin)
 python3 ilink.py proactive <user_id> -                  # proactive push (body via stdin)
 python3 ilink.py typing <user_id> <start|stop>          # show/cancel "typing…"
+python3 ilink.py notify <start|stop>                    # the official start/stop notification (best effort; the daemon sends it only with ILINK_NOTIFY_LIFECYCLE=1)
 python3 ilink.py send-image <user_id> <ctx> <image>     # reply with an image
 python3 ilink.py send-file <user_id> <ctx> <file>       # reply with a file
 python3 ilink.py send-video <user_id> <ctx> <video>     # reply with a video
@@ -571,13 +678,30 @@ The data directory defaults to `./data/` and can be overridden with the
   directory for reference, and the post-update message says so
   explicitly. Only release tags are installed, never the latest code on
   main, and never from an arbitrary URL.
-- **In-chat slash commands: not implemented**: unlike Telegram, WeChat
-  shows no command menu when you type `/` — a slash command is just
-  plain text with no discovery entry point. The bot is an LLM, so
-  natural language already covers the same intents ("how are you
-  doing?", "forget what I said above"); actions that must execute
-  exactly (subscribe/unsubscribe/install update) use exact keyword
-  matching instead of slashes.
+- **In-chat slash commands: mostly not implemented, with one exception
+  that is off by default**: unlike Telegram, WeChat shows no command menu
+  when you type `/` — a slash command is just plain text with no discovery
+  entry point. The bot is an LLM, so natural language already covers the
+  same intents ("how are you doing?", "forget what I said above"); actions
+  that must execute exactly (subscribe/unsubscribe/install update) use
+  exact keyword matching instead of slashes. The one exception is four
+  optional diagnostic commands since 1.5 (`/ping`, `/status`, `/help`,
+  `/echo`; only with `ILINK_INSTANT_COMMANDS=1`): their whole value is
+  answering while Muse is busy or down, which an LLM cannot do. The message
+  must be exactly one of them; anything with extra words, a quote or media
+  goes to Muse as usual.
+- **The new wire behaviour of 1.5 has not been verified against the real
+  server**: the identity headers, QR login's PIN and redirects,
+  `notifystart` / `notifystop`, the 4000-character cut and the 5-second typing
+  refresh follow the official plugin's documentation and source and were
+  tested against a scripted fake server, never the real iLink server. What the
+  server does with text over 4000 characters is undocumented; whether
+  `notifystart` / `notifystop` does anything server-side, and how long the phone
+  keeps "typing…" on its own, are unknown too. Each item has an off switch;
+  see [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+- **The typing refresh exists only in daemon mode**: the hook-only driver has
+  no resident process to repeat it, so there a long answer still flashes the
+  indicator once (`reply` cancels it when it finishes).
 - **Platform: Linux / macOS (POSIX) is the target, Windows runs only part
   of it**: the driver lock and the other file locks need `fcntl`, which
   native Windows lacks — the locks degrade, `ilink.py daemon` refuses to

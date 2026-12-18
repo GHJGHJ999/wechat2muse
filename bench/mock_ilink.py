@@ -139,6 +139,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # differential tests compare these across implementations.
             m.trace.append((path, self.headers.get("Authorization"),
                             body if path.startswith("ilink/") else len(body)))
+            # Same index as the trace entry. The differential harness
+            # compares the header NAMES (and a few fixed values) so an
+            # added or dropped header cannot slip through unnoticed.
+            m.htrace.append({k.lower(): v for k, v in self.headers.items()})
             fault = None
             plan = m.faults.get(path)
             if plan:
@@ -227,6 +231,7 @@ class MockILink:
         self.truncated_requests = 0  # peer vanished before the body arrived
         self.malformed_sends = 0     # sendmessage without a msg object
         self.trace = []            # [(path, authorization, raw body | size)]
+        self.htrace = []           # parallel to trace: {lower-cased header: value}
         self.faults = {}
         self.dedupe = True
         self._stop = False

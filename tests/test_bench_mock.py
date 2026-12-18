@@ -110,6 +110,21 @@ class MockServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.srv.sent_texts(), ["after"])
 
+    def test_header_trace_runs_in_step_with_the_request_trace(self):
+        # The differential harness zips the two lists: one entry per
+        # request, same order, header names lower-cased.
+        self.post(json.dumps({"msg": {
+            "client_id": "c1",
+            "item_list": [{"type": 1, "text_item": {"text": "a"}}]}}))
+        self.post(b"{}", path="/ilink/bot/getconfig")
+        self.assertEqual([t[0] for t in self.srv.trace],
+                         ["ilink/bot/sendmessage", "ilink/bot/getconfig"])
+        self.assertEqual(len(self.srv.htrace), len(self.srv.trace))
+        for hdrs in self.srv.htrace:
+            self.assertEqual(hdrs["content-type"], "application/json")
+            self.assertTrue(all(k == k.lower() for k in hdrs), hdrs)
+            self.assertIn("content-length", hdrs)
+
 
 if __name__ == "__main__":
     unittest.main()

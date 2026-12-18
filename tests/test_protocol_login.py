@@ -563,6 +563,195 @@ class ScanRedirect(LoginCase):
         self.assertEqual(calls[2].extra.get("base_url"), "https://sz.weixin.qq.com")
 
 
+class LoginNew(LoginCase):
+    """`login --new`: the whole login in one command. The QR code's id stays
+    inside the process, so it works when output is a pipe (where `qrcode`
+    prints only a prefix of the id, on purpose)."""
+
+    FULL_ID = "QR-FULL-ID-0123456789abcdef"
+    PNG = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+           "AAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+    def setUp(self):
+        super().setUp()
+        self.qrcodes = [{"qrcode": self.FULL_ID, "qrcode_img_content": self.PNG}]
+
+    def login_new(self, wait=10):
+        rc, out, _ = self.run_cmd(ilink.cmd_login_new, wait)
+        return rc, out
+
+    def test_fetch_print_wait_save_in_one_go(self):
+        self.statuses = [{"status": "wait"}, {"status": "scaned"},
+                         dict(self.CONFIRMED)]
+        rc, out = self.login_new()
+        self.assertEqual(rc, 0, out)
+        lines = out.splitlines()
+        marks = [next(i for i, ln in enumerate(lines) if ln.startswith(p))
+                 for p in ("QR_IMAGE:", "LOGIN_WAITING:10", "SCAN_STATUS:wait",
+                           "LOGIN_OK")]
+        self.assertEqual(marks, sorted(marks), out)
+        self.assertEqual(self.read_json("session.json")["bot_token"], "tok-new")
+        self.assertTrue(os.path.exists(self.path("qrcode.png")))
+
+    def test_the_code_is_requested_like_the_two_step_flow_does(self):
+        self.statuses = [dict(self.CONFIRMED)]
+        self.login_new()
+        first = self.calls[0]
+        self.assertEqual((first.method, first.path),
+                         ("POST", "ilink/bot/get_bot_qrcode?bot_type=3"))
+        self.assertEqual(first.body, {"local_token_list": []})
+
+    def test_the_full_id_drives_the_polls_but_is_not_printed_on_a_pipe(self):
+        self.statuses = [dict(self.CONFIRMED)]
+        rc, out = self.login_new()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(self.FULL_ID, out)
+        self.assertIn("QR_CODE:QR-FULL-...", out)
+        self.assertTrue(
+            self.status_calls()[0].path.endswith("qrcode=" + self.FULL_ID),
+            self.status_calls()[0].path)
+
+    def test_the_wait_is_the_one_asked_for(self):
+        # (a confirmation is on offer: a login that waited longer than asked
+        # would find it and succeed)
+        self.statuses = [dict(self.CONFIRMED)]
+        rc, out = self.login_new(wait=0)
+        self.assertEqual(rc, 1)
+        self.assertIn("LOGIN_WAITING:0", out)
+        self.assertIn("LOGIN_TIMEOUT", out)
+        self.assertEqual(self.status_calls(), [])
+        self.assertNotIn("bot_token", self.read_json("session.json"))
+
+    def test_a_code_that_cannot_be_fetched_is_a_clean_failure(self):
+        self.script = [urllib.error.URLError("network down")]
+        rc, out = self.login_new()
+        self.assertEqual(rc, 1)
+        self.assertIn("QR_FAILED:URLError", out)
+        self.assertNotIn("LOGIN_WAITING", out)
+        self.assertEqual(self.status_calls(), [])
+
+    def test_an_answer_without_a_usable_code_is_a_clean_failure(self):
+        self.qrcodes = [{"ret": 0}, {"ret": 0}]   # neither the POST nor the GET
+        rc, out = self.login_new()
+        self.assertEqual(rc, 1)
+        self.assertIn("QR_FAILED:ValueError", out)
+        self.assertNotIn("LOGIN_WAITING", out)
+        self.assertEqual(self.status_calls(), [])
+
+    def test_the_pin_step_works_inside_the_one_command(self):
+        def asks(call):
+            if "verify_code=482913" in call.path:
+                return {"status": "scaned"}
+            self.asked.append(1)
+            return {"status": "need_verifycode"}
+        self.statuses = [{"status": "wait"}, {"status": "scaned"}, asks, asks,
+                         dict(self.CONFIRMED)]
+        with self.late_pin("482913"):
+            rc, out = self.login_new()
+        self.assertEqual(rc, 0, out)
+        for marker in ("LOGIN_WAITING", "LOGIN_PIN_REQUIRED",
+                       "LOGIN_PIN_ACCEPTED", "LOGIN_OK"):
+            self.assertIn(marker, out)
+        self.assertNotIn("482913", out, "the PIN must never be printed")
+
+    def test_a_refreshed_code_is_shown_and_followed(self):
+        self.qrcodes = [
+            {"qrcode": "QR-A-0000000000", "qrcode_img_content": self.PNG},
+            {"qrcode": "QR-B-1111111111", "qrcode_img_content": self.PNG}]
+        self.statuses = [{"status": "expired"}, dict(self.CONFIRMED)]
+        rc, out = self.login_new()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("QR_IMAGE:"), 2)
+        paths = [c.path for c in self.status_calls()]
+        self.assertTrue(paths[0].endswith("qrcode=QR-A-0000000000"), paths)
+        self.assertTrue(paths[1].endswith("qrcode=QR-B-1111111111"), paths)
+
+    class Spy(io.StringIO):
+        """A pipe: what a reader can see is what has been flushed."""
+        flushed = ""
+
+        def flush(self):
+            self.flushed = self.getvalue()
+
+    def test_the_image_path_reaches_a_pipe_reader_at_once(self):
+        # A reader waiting on a pipe sees nothing of block-buffered output,
+        # and the person has to scan before anything else can happen.
+        spy = self.Spy()
+        with mock.patch.object(sys, "stdout", spy):
+            ilink._print_qrcode({"qrcode": self.FULL_ID,
+                                 "qrcode_img_content": self.PNG})
+        self.assertIn("QR_IMAGE:", spy.flushed)
+        self.assertIn("QR_CODE:", spy.flushed)
+
+    def test_everything_is_out_before_the_first_poll_blocks(self):
+        # The first status request is a long poll (up to 35 s): by then the
+        # reader must already have the image path and the waiting line.
+        spy, seen = self.Spy(), {}
+
+        def first_poll(call):
+            seen["visible"] = spy.flushed
+            return dict(self.CONFIRMED)
+        self.statuses = [first_poll]
+        with mock.patch.object(sys, "stdout", spy):
+            rc = ilink.cmd_login_new(10)
+        self.assertEqual(rc, 0)
+        self.assertIn("QR_IMAGE:", seen["visible"])
+        self.assertIn("LOGIN_WAITING:10", seen["visible"])
+
+
+class LoginNewCli(BridgeCase):
+    """Dispatch: `login --new [wait_secs]` is new; `login <qrcode> [wait]` and
+    the bare-`login` usage error are exactly as before."""
+
+    def dispatch(self, *args):
+        seen = []
+        with mock.patch.object(
+                ilink, "cmd_login_new",
+                lambda wait=300: seen.append(("new", wait)) or 0), \
+                mock.patch.object(
+                    ilink, "cmd_login",
+                    lambda qr, wait=300: seen.append(("old", qr, wait)) or 0):
+            rc, _out, err = self.run_cmd(ilink.main, ["ilink.py", "login", *args])
+        return rc, seen, err
+
+    def test_new_with_the_default_and_with_a_wait(self):
+        self.assertEqual(self.dispatch("--new")[:2], (0, [("new", 300)]))
+        self.assertEqual(self.dispatch("--new", "7")[:2], (0, [("new", 7)]))
+        self.assertEqual(self.dispatch("--new", "0")[:2], (0, [("new", 0)]))
+
+    def test_a_bad_wait_is_a_usage_error_and_runs_nothing(self):
+        for bad in ("x", "-1", "1.5", ""):
+            with self.subTest(wait=bad):
+                rc, seen, err = self.dispatch("--new", bad)
+                self.assertEqual((rc, seen), (2, []))
+                self.assertIn("usage: ilink.py login --new [wait_secs]", err)
+
+    def test_new_takes_no_qrcode_argument(self):
+        rc, seen, err = self.dispatch("--new", "QR-1")
+        self.assertEqual((rc, seen), (2, []))
+        self.assertIn("login --new [wait_secs]", err)
+
+    def test_only_the_exact_flag_selects_the_new_flow(self):
+        # everything else stays what it always was: a QR code id
+        for odd in ("--newer", "--new-x", "--NEW", "-new", "new"):
+            with self.subTest(first=odd):
+                self.assertEqual(self.dispatch(odd)[:2],
+                                 (0, [("old", odd, 300)]))
+
+    def test_the_two_step_form_is_unchanged(self):
+        self.assertEqual(self.dispatch("QR-1")[:2], (0, [("old", "QR-1", 300)]))
+        self.assertEqual(self.dispatch("QR-1", "5")[:2],
+                         (0, [("old", "QR-1", 5)]))
+        rc, seen, err = self.dispatch("QR-1", "x")
+        self.assertEqual((rc, seen), (2, []))
+        self.assertIn("usage: ilink.py login <qrcode> [wait_secs]", err)
+
+    def test_bare_login_is_still_a_usage_error(self):
+        rc, seen, err = self.dispatch()
+        self.assertEqual((rc, seen), (2, []))
+        self.assertIn("usage: ilink.py login <qrcode> [wait_secs]", err)
+
+
 class ApiOrigin(BridgeCase):
     """api() URL rules, one level above the socket."""
 

@@ -5,6 +5,7 @@ Usage:
   ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
   ilink.py status <qrcode>     # poll scan status once (JSON)
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
+  ilink.py login --new [wait_secs]  # the whole login in one command: fetch a QR code, print QR_IMAGE:<path>, wait for the scan (the id never leaves the process, so it works with piped output)
   ilink.py login-pin <digits>  # hand the digits the phone shows to a waiting `login` (LOGIN_PIN_REQUIRED)
   ilink.py bind [seconds] [--force]  # one 10-min owner-binding window (first sender wins + welcome)
                                # --force only: open the window even when owner.json exists but is corrupt
@@ -1155,7 +1156,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # release — a forgotten bump makes every deployment report itself
 # outdated forever, since the check compares this constant with the
 # latest release tag.
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
@@ -4677,6 +4678,9 @@ def _print_qrcode(data):
     else:
         print(f"QR_CODE:{qrcode[:8]}... (full id shown only on an "
               "interactive terminal)")
+    # A reader on a pipe must see the image path now, not when the buffer
+    # fills: the person has to scan it before anything else can happen.
+    sys.stdout.flush()
     return qrcode
 
 
@@ -5048,6 +5052,23 @@ def cmd_login(qrcode, wait_secs=300):
         time.sleep(1)
     print("LOGIN_TIMEOUT")
     return 1
+
+
+def cmd_login_new(wait_secs=300):
+    """The whole login in one command: fetch a QR code, print where its image
+    is (QR_IMAGE: / QR_URL:), then wait for the scan exactly as
+    `login <qrcode>` does — PIN step, redirects and QR refreshes included.
+    The code's id stays inside this process, so an agent whose output is a
+    pipe (where `qrcode` shows only a prefix of the id on purpose) can still
+    log in. Exit codes are cmd_login's; a QR code that cannot be fetched is
+    QR_FAILED and exit 1."""
+    try:
+        qrcode = _print_qrcode(_fetch_qrcode())
+    except Exception as e:  # noqa: BLE001
+        print(f"QR_FAILED:{type(e).__name__}: {e}", flush=True)
+        return 1
+    print(f"LOGIN_WAITING:{wait_secs}", flush=True)
+    return cmd_login(qrcode, wait_secs)
 
 
 # --- Token stale backoff ------------------------------------------------------
@@ -7830,11 +7851,17 @@ def cmd_notify(word):
     return 0 if ok else 1
 
 
+def _notify_lifecycle_enabled():
+    """ILINK_NOTIFY_LIFECYCLE=1 (also true / yes / on): the daemon tells the
+    backend when it starts and stops. Off unless asked."""
+    return os.environ.get("ILINK_NOTIFY_LIFECYCLE", "").strip().lower() in _ON_WORDS
+
+
 def _daemon_notify_lifecycle(state_dir, word, wait=0.0):
     """ILINK_NOTIFY_LIFECYCLE=1 only: send `word` from a short-lived thread, so
     a slow endpoint can hold neither the poll loop nor the shutdown for longer
     than `wait` seconds, and log the outcome. Returns the thread or None."""
-    if os.environ.get("ILINK_NOTIFY_LIFECYCLE", "").strip().lower() not in _ON_WORDS:
+    if not _notify_lifecycle_enabled():
         return None
 
     def run():
@@ -9475,6 +9502,47 @@ def _poll_log_summary(line):
     return "poll: last error (see poll.log)"
 
 
+def _origin_for_display(url):
+    """scheme://host[:port] of `url`, never userinfo, path or query."""
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{parts.hostname or ''}{port}"
+    except ValueError:
+        return "(unreadable)"
+
+
+def _health_settings_lines():
+    """Two informational lines for health: where API calls go, and what the
+    opt-in and tunable switches of this install resolve to. Never a warning
+    (the verdict is untouched): the usual first question is "why did /ping not
+    answer" or "why does the typing indicator not stay on"."""
+    origin = _api_base_url()
+    note = ""
+    if BASE_URL != DEFAULT_BASE_URL:
+        note = " (ILINK_BASE_URL)"
+    else:
+        saved = load_session().get("baseurl")
+        if os.environ.get("ILINK_USE_SESSION_BASEURL", "1").strip() == "0":
+            note = " (session baseurl switched off)" if saved else ""
+        elif saved:
+            clean = _clean_api_origin(saved)
+            if clean is None:
+                note = " (saved baseurl refused)"
+            elif clean != DEFAULT_BASE_URL:
+                note = " (from the login)"
+
+    def on(flag):
+        return "on" if flag else "off"
+    keep = _typing_keepalive_secs()
+    typing = f"{keep:g}s (max {_typing_max_secs():g}s)" if keep else "off"
+    return [f"api: {_origin_for_display(origin)}{note}",
+            "features: client_identity=" + on(_identity_enabled())
+            + " instant_commands=" + on(_instant_commands_enabled())
+            + " notify_lifecycle=" + on(_notify_lifecycle_enabled())
+            + f" typing_keepalive={typing} reply_limit={_reply_text_limit()}"]
+
+
 def cmd_health(offline=False):
     """Self-check: auth, live token probe, message queue, last poll error.
     Exit code 0 = healthy, 1 = warnings, 2 = broken.
@@ -9630,10 +9698,25 @@ def cmd_health(offline=False):
         pass
 
     try:
-        lines.append(f"owners: {len(load_owner_ids())} allowlisted")
+        owner_set = load_owner_ids()
+        lines.append(f"owners: {len(owner_set)} allowlisted")
+        # Who scanned the QR code against who is bound. Information only: a
+        # deployer may well have made another person the owner on purpose,
+        # and a warning could only be silenced by widening the allowlist.
+        # The id itself is never printed.
+        scanner = s.get("ilink_user_id")
+        if owner_set and isinstance(scanner, str) and scanner:
+            lines.append("QR login: scanned by an owner account"
+                         if scanner in owner_set else
+                         "QR login: scanned by an account that is not an "
+                         "owner (owner.json lists others)")
     except OwnerConfigError as e:
         warnings.append(f"owner config unreadable: {e}")
         lines.append("owners: CONFIG ERROR (owner.json unreadable)")
+    try:
+        lines.extend(_health_settings_lines())
+    except Exception:  # noqa: BLE001 - information only; never costs the verdict
+        pass
     try:
         with open(os.path.join(BRIDGE, "unknown_senders.json"), encoding="utf-8") as f:
             unknown = json.load(f)
@@ -10756,6 +10839,14 @@ def main(argv):
     if cmd == "qrcode":
         return cmd_qrcode()
     if cmd == "login":
+        if len(argv) >= 3 and argv[2] == "--new":
+            wait = 300
+            if len(argv) > 3:
+                wait = _int_arg(argv[3], "ilink.py login --new [wait_secs]",
+                                min_value=0)
+                if wait is None:
+                    return 2
+            return cmd_login_new(wait)
         if not _need(argv, 3, "ilink.py login <qrcode> [wait_secs]"):
             return 2
         if len(argv) > 3:

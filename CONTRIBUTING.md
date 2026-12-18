@@ -81,7 +81,7 @@ measuring against) and the tree you are working on.
 
 | Tool | The question it answers |
 | --- | --- |
-| `bench/differential.py --oracle <ref> --new <tree>` | Do both trees behave the same? Scripted sessions over every command, error path and injectable server fault; compares stdout, exit codes, the exact requests on the wire and the resulting state files. A difference is a regression, or an entry in `ALLOWED` with its reason — never waved away. |
+| `bench/differential.py --oracle <ref> --new <tree>` | Do both trees behave the same? Scripted sessions over every command, error path and injectable server fault; compares stdout, exit codes, the exact requests on the wire (path, auth, body, every header name and the protocol-fixed header values) and the resulting state files. A difference is a regression, or an entry in `ALLOWED` with its reason — never waved away. |
 | `bench/chaos.py --impl <tree> [--impl <ref>]` | Is exactly-once delivery crash-proof? SIGKILLs each command at *every* crash point (each fsync, rename, request, SQLite commit — `bench/crashrun.py` arms them), then runs randomized kill storms against a faulty server, and checks the invariants: no lost or duplicated reply, a retry reuses its `client_id`, no half-written state, the cursor never ahead of durable state. |
 | `bench/soak.py --impl <tree> ...` | Do the resident daemon and a worker stay correct and flat under minutes of sustained and bursty load? Latency percentiles, RSS / FD drift, CPU per message, clean `SIGTERM`. |
 | `bench/scaling.py --impl <tree> ...` | How does each operation scale with state size (send ledger 1 000 → 500 000 keys)? |
@@ -96,7 +96,12 @@ House rules for changes that touch durable state, the send path or the
 daemon loop:
 
 - Run `chaos.py` (all scenarios, at least three storm seeds) and
-  `differential.py` before and after; both must stay green. A storm
+  `differential.py` before and after; both must stay green. Since 1.5 run
+  the differential **twice**: as is, and with `ILINK_CLIENT_IDENTITY=0`
+  exported. The second run is the proof that the kill switch really
+  restores the old wire format: none of the `identity` / `base_info`
+  entries in `ALLOWED` may fire in it. Run it against the original
+  release and against the previous one. A storm
   that reports a violation is either a bug in the code or a bug in the
   harness — find out which before moving on (the mock once recorded a
   client killed between its headers and its body as an empty message;

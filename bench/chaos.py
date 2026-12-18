@@ -3,7 +3,7 @@
 duplicate anything?
 
     python3 chaos.py --impl ~/w2m_oracle --impl ~/w2m_new \
-        [--only send,send_upgrade,proactive,send_file,commit,daemon,storm]
+        [--only send,send_upgrade,proactive,send_file,reply,commit,daemon,storm]
         [--jobs 4] [--detail] [--json out.json]
 
 The same experiments run against any ilink.py checkout, aimed at the
@@ -30,6 +30,12 @@ Two kinds of experiment.
        and never touches the network
      * (send_upgrade) a ledger written by the previous release survives a
        crash in the middle of its migration: old keys are still known
+   reply (one process, three bubbles: text, file, text)
+     * the server holds the three messages in that order, none twice
+     * one client_id per bubble however often its request was repeated,
+       and no two bubbles share one
+     * the recovery run finishes the answer (REPLY_OK) and a further run
+       is three SEND_ALREADY_SENT that never touch the network
    commit
      * the cursor is never ahead of the seen ids (seen is durable first)
      * the session file is never torn (the login token survives)
@@ -328,6 +334,92 @@ class SendFile(KeyedSend):
                 "--key", self.KEY]
 
 
+class Reply(Scenario):
+    """`ilink.py reply`: one composed answer, three bubbles (text, file,
+    text), all from ONE process. Killed anywhere - between two bubbles,
+    inside the encrypted upload of the middle one, between a request and
+    its record - the same command again must finish the answer."""
+    name = "reply"
+    blurb = "keyed three-bubble reply (text, file, text) from one process"
+    profile = dict(contacts=2)
+    KEY = "chaos-reply-1"
+    TEXTS = ("reply one \u4f60\u597d", "reply three \U0001f642")
+    BUBBLES = 3
+
+    def __init__(self):
+        # The bubble's file lives outside every world: the command only
+        # reads it, so one copy serves all of them (and `stdin`, a
+        # per-scenario attribute, can name it).
+        self._media_dir = tempfile.mkdtemp(prefix="chaos-reply-media-")
+        self.media = os.path.join(self._media_dir, "chaos-reply.bin")
+        with open(self.media, "wb") as f:
+            f.write(random.Random(13).randbytes(20 * 1024))
+        self.stdin = (f"{self.TEXTS[0]}\n<<<file:{self.media}>>>\n"
+                      f"{self.TEXTS[1]}\n")
+
+    def args(self, w):
+        return ["reply", OWNER, "--key", self.KEY, "--ctx", CTX, "-"]
+
+    def bubble_cids(self, srv):
+        """client_ids of every sendmessage REQUEST, grouped by bubble (a
+        text by its words, the file by its type)."""
+        groups = collections.defaultdict(list)
+        for path, _auth, body in list(srv.trace):
+            if path != "ilink/bot/sendmessage":
+                continue
+            try:
+                msg = json.loads(body)["msg"]
+                item = (msg.get("item_list") or [{}])[0]
+            except (ValueError, KeyError, TypeError):
+                continue
+            ident = ((item.get("text_item") or {}).get("text")
+                     if item.get("type") == 1 else f"type-{item.get('type')}")
+            groups[ident].append(msg.get("client_id"))
+        return groups
+
+    def verify(self, impl, w, k, crashed):
+        v, notes = [], {}
+        r1 = w.run(impl, self.args(w), stdin=self.stdin)
+        w.settle()
+        n1 = w.srv.send_attempts
+        r2 = w.run(impl, self.args(w), stdin=self.stdin)
+        w.settle()
+        n2 = w.srv.send_attempts
+        if r1.returncode != 0 or f"REPLY_OK:{self.BUBBLES}" not in r1.stdout:
+            v.append(f"recovery run failed: rc={r1.returncode} "
+                     f"out={r1.stdout.strip()[-120:]!r} "
+                     f"err={r1.stderr.strip()[-80:]!r}")
+        if (r2.returncode != 0
+                or f"REPLY_OK:{self.BUBBLES}" not in r2.stdout
+                or r2.stdout.count("SEND_ALREADY_SENT") != self.BUBBLES):
+            v.append(f"a settled reply is not {self.BUBBLES}x "
+                     f"SEND_ALREADY_SENT: rc={r2.returncode} "
+                     f"out={r2.stdout.strip()[-160:]!r}")
+        if n2 != n1:
+            v.append("a settled reply went to the network again")
+        # What the recipient sees: three messages, in order, none twice.
+        shown = [((r["item_list"] or [{}])[0].get("type"), r["text"])
+                 for r in w.srv.sent]
+        want = [(1, self.TEXTS[0]), (4, None), (1, self.TEXTS[1])]
+        if shown != want:
+            v.append(f"the server holds {shown!r}, wanted {want!r}")
+        groups = self.bubble_cids(w.srv)
+        if len(groups) != self.BUBBLES:
+            v.append(f"{len(groups)} different bubbles reached the network, "
+                     f"expected {self.BUBBLES}")
+        for ident, cids in groups.items():
+            if len(set(cids)) != 1:
+                v.append(f"bubble {ident!r} used {len(set(cids))} client_ids")
+        all_cids = {c for cids in groups.values() for c in cids}
+        if len(all_cids) != len(groups):
+            v.append("two bubbles shared one client_id")
+        notes["requests"] = sum(len(c) for c in groups.values())
+        notes["resent_same_cid"] = notes["requests"] > self.BUBBLES
+        v += hygiene(w)
+        notes["orphans"] = orphans(w)
+        return v, notes
+
+
 class Commit(Scenario):
     name = "commit"
     blurb = "poll commit: seen ids, then cursor"
@@ -534,7 +626,8 @@ class DaemonRound(Scenario):
 
 
 SCENARIOS = {s.name: s for s in (
-    SendText(), SendUpgrade(), Proactive(), SendFile(), Commit(), DaemonRound())}
+    SendText(), SendUpgrade(), Proactive(), SendFile(), Reply(), Commit(),
+    DaemonRound())}
 
 
 # ------------------------------------------------------------------ campaign

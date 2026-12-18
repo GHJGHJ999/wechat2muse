@@ -63,7 +63,8 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
   推送两种模式）。协议细节有坑（两处枚举/编码不一致），代码里有注释。
   ECB 为协议要求，仅做传输加密，不提供完整性，敏感文件不建议走此通道。
 - **"正在输入"状态** — 回复生成期间自动亮起 typing 指示
-  （`getconfig` 取 `typing_ticket` + `sendtyping` 开关，票据缓存 9 分钟），
+  （`getconfig` 取 `typing_ticket` + `sendtyping` 开关，票据缓存 9 分钟；
+  daemon 模式下每 5 秒续一次、直到这批消息处理完，上限 5 分钟，不再亮一下就灭），
   等待不干等，对方能看到机器人"活着"
 - **主动推送** — 协议“文档”没写，但 `sendmessage` 配合缓存的
   `context_token` 可以主动给用户发消息（token 失效时有无 token 兜底重试）
@@ -105,6 +106,22 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
   认领后约 50 ms 就恢复拉取并能在长轮询中即刻停下、所有计时改用单调
   时钟；进程死在任何一个写盘点，回复都不丢不重。实测数据和没到 100×
   的实话见下面的「性能与可靠性（1.4）」
+- **更像官方客户端（1.5）** — 每个请求带上官方客户端声明的身份
+  （`iLink-App-Id` / `iLink-App-ClientVersion` 头、`base_info.bot_agent`），
+  扫码登录补齐官方流程（POST 取码、手机上的验证码 PIN、跨机房跳转、
+  “已绑定”），登录返回的 host 会用于后续调用（带域名白名单）。
+  `ilink.py login --new` 一条命令出二维码并等扫码，Muse 在管道里也能登录。
+  哪些是官方行为、哪些是本项目扩展、哪些没经真机验证，见
+  [`docs/PROTOCOL.md`](docs/PROTOCOL.md)
+- **一个命令回完整条（1.5）** — `ilink.py reply`：多气泡、文字与图片 / 文件
+  混发、同一进程同一条连接、发之前自己复查队列（有新消息就退出码 4，
+  让 Muse 合并后重答）、发完自动取消“正在输入”；崩溃后原样重跑不重复。
+  长文本按官方客户端的方式（4000 字 / 条，按 UTF-16 计）在段落、句子
+  边界切开，代码块跨条时自动补上围栏
+- **追问更快、可选的即时指令（1.5）** — 守候中的 worker 每 0.25 秒看一次
+  队列（原来最慢 5 秒）；可选的 `/ping`、`/status`、`/help`、`/echo`
+  由桥自己回答，不唤醒 Muse、不花 token，分身忙或挂了也能探活
+  （默认关闭，见下面「1.5」一节和「已知限制」）
 - **打磨拟人化的回复** — 回复先像人打字：长句拆成短句，先给结论
   再说细节，说大白话、不用模板套话；内容自然分段时拆成 2~3 个短
   气泡（先接一句、再说正事、最后问一句），不把一句话硬切成两半；
@@ -214,6 +231,66 @@ home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
 
 细节见 `examples/muse-hook/README.md` 与 `AGENTS.md` §2、§2.5、§4。
 
+## 1.5：更像官方客户端，也更适合和 Muse 聊天
+
+1.5 做两件事：**把线上行为向腾讯官方客户端（`Tencent/openclaw-weixin`）看齐**，
+以及**让“你发微信 → Muse 干活 → 回你”这条链路更顺**。逐项的“官方行为 / 本项目
+扩展 / 未经服务端验证”对照表见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
+
+**对话体验**
+
+| 你感受到的 | 怎么做到的 |
+|---|---|
+| 追问被更快接住 | 守候中的 worker 每 0.25 秒看一次队列（原来最慢 5 秒才发现）；`reply` 一个进程、一条连接发完所有气泡 |
+| “正在输入”不再亮一下就灭 | daemon 每 5 秒续一次，直到这批消息处理完（上限 5 分钟，到点自动取消） |
+| 长回答不被截断、不被拒收 | `reply` 按官方客户端的 4000 字 / 条（UTF-16 计）在段落、句子边界切开；代码块跨条时自动补围栏 |
+| 不会答非所问 | `reply` 发之前自己复查队列，有新消息就退出码 4，让 Muse 合并后重答 |
+| 分身忙或挂了也能探活 | 可选的 `/ping`、`/status`、`/help`、`/echo`：桥自己回，不唤醒 Muse、不花 token |
+
+**协议一致性**：每个请求带官方客户端声明的身份（`iLink-App-Id`、
+`iLink-App-ClientVersion`、`base_info.bot_agent`；`ILINK_CLIENT_IDENTITY=0` 一键还原
+1.5 之前的线格式）；扫码登录补齐官方流程（POST 取码、手机弹出的验证码 PIN、
+跨机房跳转、“已绑定”）；登录返回的 host 用于后续调用（带域名白名单）；`-14` 在
+`ret` / `errcode` / `code` 任一字段都认；新增官方的 `notifystart` / `notifystop`。
+
+**新命令**
+
+```bash
+python3 ilink.py login --new         # 一条命令：打印二维码图片路径，然后等扫码（管道里也能用）
+python3 ilink.py login-pin <数字>     # 手机上弹出验证码时，回填给正在等待的 login
+python3 ilink.py reply <owner_id> --key <message_id> <<'EOF'   # 一次回完：多气泡、图文混发
+第一段
+<<<bubble>>>
+第二段
+<<<image:/path/to/chart.png>>>
+EOF
+python3 ilink.py notify start|stop   # 手动发官方的启停通知（尽力而为）
+python3 ilink.py health              # 多了 api: / features: / QR login: 三行信息，不影响判定
+```
+
+**新开关**（全部可选）
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `ILINK_INSTANT_COMMANDS` | 关 | `1` 开启 `/ping` `/status` `/help` `/echo` |
+| `ILINK_TYPING_KEEPALIVE` / `ILINK_TYPING_MAX_SECS` | 5 / 300 | “正在输入”续期间隔（2–60 秒，`0` / `off` 关闭）/ 单批上限（秒） |
+| `ILINK_REPLY_TEXT_LIMIT` | 4000 | `reply` 单条文本上限（500–20000，UTF-16 计） |
+| `ILINK_NOTIFY_LIFECYCLE` | 关 | `1` 让 daemon 启停时发 `notifystart` / `notifystop` |
+| `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | 守候 worker 查队列的间隔 / 刷心跳的间隔（秒） |
+| `ILINK_CLIENT_IDENTITY` | 开 | `0` 还原 1.5 之前的线格式 |
+
+**老实话**：1.5 新增的全部线上行为，**只对着脚本化的假服务器测过，没有连过真实
+iLink 服务器**。官方行为是对照腾讯插件的文档与源码实现的；服务端对超过 4000 字的
+文本、`notifystart` / `notifystop`、续期的“正在输入”实际怎么反应，要真机才知道。
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) 末尾有一份 6 步真机验收清单，每一项都有关闭
+开关。测试方面：全套 1385 个用例在 Python 3.10 到 3.13 上全部通过；每个新功能另做了
+变异测试（在 `ilink.py` 里人为注入 300 多处缺陷，逐个确认至少有一个测试会失败）；
+下面「怎么验证的」里的差分测试这次连请求头也一并比对，分别对原版 1.3.3 和 1.4.0 各跑了
+两遍——开着客户端标识、以及 `ILINK_CLIENT_IDENTITY=0`。第二遍里旧线格式确实回来了，
+而故意弄坏开关的副本会让这一遍变红。崩溃测试（`bench/chaos.py`）也在 1.5 的树上重跑了一遍，
+并新增一个场景：把 `reply` 杀死在它的每一个崩溃点（68 个）。合计 244 个崩溃点，外加三轮每轮
+200 条消息的 SIGKILL 风暴：回复一条不丢、一条不重。
+
 ## 性能与可靠性（1.4）
 
 1.4 把桥的底层从头过了一遍：状态存储、网络层、daemon 主循环、崩溃恢复。目标只有一条——**对外行为一字不改，只让它更快、更稳**。“行为不变”不靠自觉，靠对照实验（见下面的「怎么验证的」）。
@@ -276,7 +353,7 @@ home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
 ### 怎么验证的
 
 - **单元测试**：932 个（`python3 -m unittest discover -s tests`），Linux 全过。
-- **差分测试**（`bench/differential.py`）：把同一组脚本化会话——每个命令、每条错误路径、各种服务端故障——分别对 1.3.3 和 1.4 各跑一遍，逐项比较 stdout、退出码、线上请求序列和落盘状态：19 组场景里，17 组逐字一致，2 组只有登记在案、带理由的差异（`ALLOWED` 列表，一条一个理由）。畸形输入那一组里，1.3.3 在 53 个步骤中有 32 个违反契约（抛 Python 栈、悄悄丢数据、不写审计……），1.4 为 0。
+- **差分测试**（`bench/differential.py`）：把同一组脚本化会话——每个命令、每条错误路径、各种服务端故障——分别对 1.3.3 和 1.4 各跑一遍，逐项比较 stdout、退出码、线上请求序列和落盘状态：19 组场景里，17 组逐字一致，2 组只有登记在案、带理由的差异（`ALLOWED` 列表，一条一个理由）——这是 1.4 发布时的比对；1.5 起 harness 连请求头也一并比对，由此又露出 1.4 的一处已登记差异（keep-alive 连接池不再发送 urllib 的 `Connection: close`），1.5 本身的比对见上面「1.5」一节。畸形输入那一组里，1.3.3 在 53 个步骤中有 32 个违反契约（抛 Python 栈、悄悄丢数据、不写审计……），1.4 为 0。
 - **崩溃测试**（`bench/chaos.py`）：把命令杀死在每一个崩溃点（发送 21、在旧版账本上发送并迁移 31、主动推送 21、文件发送 27、提交 8、daemon 一轮 66，共 174 个），再跑随机 SIGKILL 风暴（daemon 和发送进程被随机杀，服务端随机丢包 / 500 / 吞回包 / 回 `ret=-2`，每次 200 条消息，含机器被 CPU 和同步磁盘写占满的情形）：回复一条不丢、一条不重。
 - **长跑与规模扫描**（`bench/soak.py`、`bench/scaling.py`）：90 秒持续负载 410/410 答复、零违例，daemon 内存斜率 0 KiB/min；账本从 1 千扫到 50 万 key。
 - **测试本身也被“拷问”过**：对新增的每组测试和每个 harness 做变异测试（在临时副本里人为注入缺陷，看测试抓不抓得住）：93 个缺陷全部被抓住。
@@ -288,9 +365,11 @@ home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
 ```bash
 pip install -r requirements.txt
 
-# 1. 扫码登录（打印二维码图片路径，用微信扫）
-python3 ilink.py qrcode
-python3 ilink.py login <qrcode-id>     # 登录态存入 data/session.json
+# 1. 扫码登录：一条命令，先打印二维码图片路径（用微信扫），再等待扫码；
+#    手机若弹出验证码，按提示用 `ilink.py login-pin <数字>` 回填
+python3 ilink.py login --new           # 登录态存入 data/session.json
+#    旧的两步法 `qrcode` + `login <qrcode-id>` 仍可用，但 qrcode 的输出被管道
+#    接走时只显示 id 前缀（id 是登录凭据，有意如此），脚本里请用 --new
 
 # 2. 绑定主人（必需）：开启 10 分钟绑定窗口，然后给机器人发一条任意消息。
 #    第一个发信的账号即成为 Owner，机器人会连发四条欢迎消息确认绑定（含一条订阅更新提醒的提问）；
@@ -318,8 +397,7 @@ LLM_API_KEY=sk-... python3 daemon.py --llm
 Muse 的运行环境里通常也没有 Docker。）登录态和媒体存在 `./data` 卷里：
 
 ```bash
-docker compose run --rm bot python3 ilink.py qrcode        # 扫码登录一次
-docker compose run --rm bot python3 ilink.py login <qrcode-id>
+docker compose run --rm bot python3 ilink.py login --new   # 扫码登录一次
 docker compose run --rm bot python3 ilink.py bind          # 10 分钟内发条消息绑定主人
 docker compose up -d                                        # 默认 --echo 模式
 ```
@@ -327,8 +405,11 @@ docker compose up -d                                        # 默认 --echo 模�
 单条命令速查：
 
 ```bash
+python3 ilink.py login --new [等待秒数]                   # 登录一条命令：二维码 + 等扫码（默认 300 秒）
+python3 ilink.py login-pin <数字>                        # 手机弹出验证码时回填给正在等待的 login
 python3 ilink.py bind                                   # 绑定主人（10 分钟窗口，首个发信人成为 Owner）
 python3 ilink.py poll                                   # 拉一轮新消息（JSON）
+python3 ilink.py reply <user_id> --key <id> -           # 一次回完多个气泡（正文走 stdin，`<<<bubble>>>` 分隔，`<<<image:路径>>>` 发图）
 python3 ilink.py send <user_id> <context_token> -       # 发回复（正文走 stdin）
 python3 ilink.py proactive <user_id> -                  # 主动推送（正文走 stdin）
 python3 ilink.py typing <user_id> <start|stop>          # 显示/取消"正在输入"
@@ -345,6 +426,7 @@ python3 ilink.py update-to <tag> [--hook-dir <dir>]    # 装指定 Release（两
 python3 ilink.py rollback [--hook-dir <dir>]           # 从最新 .bak-* 备份恢复
 python3 ilink.py watchdog [--max-age-mins N]           # hook 心跳看门狗（默认 30 分钟）
 python3 ilink.py warm-typing                           # 预热 typing 票据（只刷新缓存，不亮提示）
+python3 ilink.py notify <start|stop>                   # 官方的启停通知（尽力而为，默认只在 ILINK_NOTIFY_LIFECYCLE=1 时由 daemon 发）
 python3 ilink.py stats                                 # 本地快照（不调服务端）
 python3 ilink.py ledger-dump [--key <id>]              # 以旧 JSON 的形状打印发送账本（排查 / 回退用）
 python3 ilink.py preflight                             # 登录前环境预检
@@ -428,11 +510,24 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   更新完的消息里也会写明这一点。只装 Release tag，不装 main 的
   最新代码，也不认任意链接。更新校验的信任锚是 GitHub 账号安全：
   hash 与代码同出一个 release，无签名（sigstore/GPG 是后续方向）。
-- **微信内斜杠命令：不做**：微信不像 Telegram，输入 / 不会弹出
-  命令菜单，斜杠命令发出去只是普通文字、没有发现入口；分身是
-  LLM，自然语言已覆盖同类意图（“状态怎么样”“忘掉上面说的”
-  直接说就行）；必须精确执行的动作（订阅/取消订阅/安装更新）
-  用精确关键词匹配实现，不走斜杠。
+- **微信内斜杠命令：基本不做，唯一的例外默认关闭**：微信不像
+  Telegram，输入 / 不会弹出命令菜单，斜杠命令发出去只是普通文字、
+  没有发现入口；分身是 LLM，自然语言已覆盖同类意图（“状态怎么样”
+  “忘掉上面说的”直接说就行）；必须精确执行的动作（订阅/取消订阅/
+  安装更新）用精确关键词匹配实现，不走斜杠。唯一的例外是 1.5 起
+  可选的 4 条诊断指令（`/ping` `/status` `/help` `/echo`，设
+  `ILINK_INSTANT_COMMANDS=1` 才开，默认关）：它们的价值恰恰是
+  “分身忙或挂了也能回”，这一点 LLM 做不到。整条消息必须恰好是
+  这四条之一，带多余的字、引用或媒体的都照常交给分身。
+- **1.5 的新增线上行为没有对真实服务器验证过**：身份头、扫码登录的
+  PIN / 跳转、`notifystart` / `notifystop`、4000 字切分、5 秒一次的
+  “正在输入”续期，都是照官方插件的文档与源码实现、对着脚本化的假
+  服务器测的，没有连过真实 iLink 服务器。服务端对超过 4000 字的
+  文本到底怎么处理没有文档；`notifystart` / `notifystop` 在服务端有没有
+  效果、手机上的“正在输入”自己能亮多久，同样未知。每一项都有关闭
+  开关，见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
+- **“正在输入”续期只在 daemon 模式有**：纯 hook 模式没有常驻进程，
+  不会自己续，长回复仍是亮一下就灭（`reply` 发完会主动取消它）。
 - **运行平台：Linux / macOS（POSIX）为准，Windows 只能跑一部分**：
   驱动锁等文件锁依赖 `fcntl`，Windows 原生没有——锁会降级，
   `ilink.py daemon` 直接拒绝启动（`DAEMON_LOCK_ERROR`），测试套件里
