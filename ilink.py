@@ -58,6 +58,7 @@ Usage:
   most the first text — the deduped retry never re-delivers.
 """
 import base64
+import bisect
 from collections import Counter
 from collections.abc import Mapping, MutableMapping
 import contextlib
@@ -7202,6 +7203,228 @@ def _parse_reply_json(raw):
     return bubbles
 
 
+# --- long answers: split like the official client -----------------------------
+# The official channel declares `outbound.textChunkLimit: 4000`: its host cuts
+# longer text into pieces of at most 4000 characters (JavaScript string length,
+# i.e. UTF-16 code units) and sends each as an ordinary message. The bridge sent
+# whatever it was given in one request, so a long answer was left to whatever the
+# server does with an oversized message (it is not documented). `reply` now cuts
+# such a bubble the way the official client would: at a paragraph, a line, a
+# sentence or a space, never inside a word if it can be helped, and a fenced code
+# block that has to be cut is closed at the end of one piece and reopened, with
+# the same language label, at the start of the next. Text that fits is not
+# touched at all. `send` and `proactive` keep their one-request behaviour.
+REPLY_TEXT_LIMIT = 4000
+REPLY_TEXT_LIMIT_MIN = 500
+REPLY_TEXT_LIMIT_MAX = 20000
+# A fence marker line: 3-16 backticks or tildes, then a short info string. Longer
+# lines are plain text, so the opener and closer that get added to a cut block
+# stay a few dozen characters long.
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,16}|~{3,16})([^\n]{0,80})$")
+_FENCE_START_RE = re.compile(r" {0,3}(?:`{3}|~{3})")
+_SPLIT_PARA_RE = re.compile(r"\n(?:[ \t\r]*\n)+")
+_SPLIT_BLANKS_RE = re.compile(r"(?:[ \t\r]*\n)+")
+# A sentence end: CJK punctuation, or ASCII punctuation followed by white space
+# (so "3.14" and "a.b" stay whole), each with any closing quotes or brackets.
+# Only the end of the last match in the window is used, so a run like "?!" or
+# "。。。" needs no `+`: its last mark is the match.
+_SPLIT_SENTENCE_RE = re.compile(
+    "(?:[。！？；…][\"'”’」』）)\\]】》]*"
+    "|[.!?;][\"'”’」』）)\\]】》]*(?=\\s|$))")
+_SPLIT_CLOSER_RESERVE = 1 + 16        # "\n" + the longest fence marker
+
+
+def _reply_text_limit():
+    """Longest text bubble `reply` sends, in UTF-16 code units: 4000 as the
+    official client; ILINK_REPLY_TEXT_LIMIT overrides it (clamped to
+    500..20000; anything that is not an integer reads as the default)."""
+    raw = os.environ.get("ILINK_REPLY_TEXT_LIMIT", "").strip()
+    try:
+        value = int(raw) if raw else REPLY_TEXT_LIMIT
+    except ValueError:
+        return REPLY_TEXT_LIMIT
+    return min(REPLY_TEXT_LIMIT_MAX, max(REPLY_TEXT_LIMIT_MIN, value))
+
+
+def _utf16_units(text):
+    """Length of `text` the way JavaScript counts it (what the official
+    client's 4000 means): a character outside the BMP counts twice."""
+    if text.isascii():
+        return len(text)
+    return len(text) + sum(1 for ch in text if ord(ch) > 0xFFFF)
+
+
+def _fence_map(text):
+    """Per line of `text`: (start offset, end offset, is a fence marker line,
+    the opening line of the fenced block the line STARTS in, or None)."""
+    lines, offset, current = [], 0, None   # current = (char, length, opener line)
+    for line in text.split("\n"):
+        end = offset + len(line)
+        match = _FENCE_RE.match(line)
+        lines.append((offset, end, bool(match),
+                      current[2] if current else None))
+        if match:
+            marker, rest = match.group(1), match.group(2)
+            if current is None:
+                # a backtick fence cannot carry a backtick in its info string
+                if not (marker[0] == "`" and "`" in rest):
+                    current = (marker[0], len(marker), line.strip())
+            elif (marker[0] == current[0] and len(marker) >= current[1]
+                    and not rest.strip()):
+                current = None
+        offset = end + 1
+    return lines
+
+
+def _skip_blank_lines(text, pos):
+    """`pos` moved past any whole blank lines that start there (the
+    indentation of the first real line is kept)."""
+    found = _SPLIT_BLANKS_RE.match(text, pos)
+    return found.end() if found else pos
+
+
+def _split_cut(text, start, end, min_fill):
+    """Where to end the piece that starts at `start` and may reach `end`:
+    (end of its body, start of the next piece). The best natural break wins:
+    a blank line, then a line break, then a sentence end, then a space; each
+    only when it leaves the piece at least `min_fill` characters long. No
+    break like that means a hard cut at `end`."""
+    floor = start + min_fill
+    last = None
+    for found in _SPLIT_PARA_RE.finditer(text, start, end + 1):
+        last = found
+    if last is not None and last.start() >= floor:
+        return last.start(), last.end()
+    at = text.rfind("\n", start, end + 1)
+    if at >= floor:
+        return at, at + 1
+    last = None
+    for found in _SPLIT_SENTENCE_RE.finditer(text, start, min(len(text), end + 1)):
+        if found.end() <= end:
+            last = found
+    if last is not None and last.end() >= floor:
+        after = last.end()
+        while after < len(text) and text[after] in " \t":
+            after += 1
+        return last.end(), after
+    at = max(text.rfind(" ", start, end + 1), text.rfind("\t", start, end + 1))
+    if at >= floor:
+        after = at + 1
+        while after < len(text) and text[after] in " \t":
+            after += 1
+        return at, after
+    return end, end
+
+
+def _plan_cut(text, lines, starts, start, end, min_fill):
+    """One cut of the piece that starts at `start` and may reach `end`:
+    (end of its body, start of the next piece, `inside`, `reopen`).
+
+    `inside` is the opening line of the fenced block the body ends in (the
+    piece must close it), `reopen` the block the next piece has to open again.
+    They differ in one case: the cut falls just before the closing marker of
+    that block. The piece's own closer already ends it, so the original marker
+    is dropped and nothing is reopened (the next piece must not begin with an
+    empty block).
+
+    The next piece starts after any blank lines at the cut, and a cut never
+    goes through a fence marker line."""
+    n = len(text)
+    body_end, next_start = _split_cut(text, start, end, min_fill)
+    index = bisect.bisect_right(starts, body_end) - 1
+    line_start, line_end, is_fence, inside = lines[index]
+    if is_fence and line_start < body_end < line_end:
+        body_end = next_start = line_start
+    elif body_end == line_end and index + 1 < len(lines):
+        inside = lines[index + 1][3]      # the cut ends the line: the block
+        #                                   state is that of the NEXT line
+    next_start = _skip_blank_lines(text, next_start)
+    reopen = inside
+    # (only a marker that really starts a line closes the block: a ``` that ends
+    # a content line is text, and the next piece must not lose it)
+    if inside and next_start < n and (next_start == 0 or text[next_start - 1] == "\n"):
+        line = text[next_start:next_start + 100].split("\n", 1)[0]
+        closing, opening = _FENCE_RE.match(line), _FENCE_RE.match(inside)
+        if (closing and closing.group(1)[0] == opening.group(1)[0]
+                and len(closing.group(1)) >= len(opening.group(1))
+                and not closing.group(2).strip()):
+            next_start = _skip_blank_lines(text, min(n, next_start + len(line) + 1))
+            reopen = None
+    return body_end, next_start, inside, reopen
+
+
+def _good_piece_start(text, pos, reopen):
+    """May a piece of the text begin at `pos` (`reopen`: after the opening line
+    of a block it has to open again)? Not when it would read as a stray flag
+    (`send` refuses a body that starts with `--`, which a Markdown rule `---`
+    does; a piece that opens with a fence line is out of that), and not, in
+    the middle of a line, with a fence marker the line only carried along:
+    Markdown would read the rest as code, or end the reopened block at once."""
+    if pos >= len(text):
+        return True
+    if not reopen and text[pos:pos + 200].lstrip().startswith("--"):
+        return False
+    return text[pos - 1] == "\n" or not _FENCE_START_RE.match(text, pos)
+
+
+def _split_text(text, limit):
+    """`text` as pieces of at most `limit` UTF-16 code units. Text that fits
+    comes back untouched; otherwise no piece is empty, nothing but whitespace
+    at a cut is dropped, and a fenced code block that a cut falls into is
+    closed at the end of its piece and reopened at the start of the next."""
+    if limit < REPLY_TEXT_LIMIT_MIN:
+        # a fence marker line (up to 99 characters) and the opener/closer a cut
+        # block carries must always leave room for text
+        raise ValueError(f"limit must be at least {REPLY_TEXT_LIMIT_MIN}")
+    if _utf16_units(text) <= limit:
+        return [text]
+    n = len(text)
+    cum = [0]                       # cum[i]: UTF-16 units of text[:i]
+    for ch in text:
+        cum.append(cum[-1] + (2 if ord(ch) > 0xFFFF else 1))
+    lines = _fence_map(text)
+    starts = [ln[0] for ln in lines]
+    min_fill = limit // 4
+    pieces, start, reopen = [], 0, None
+    while start < n:
+        prefix = reopen + "\n" if reopen else ""
+        used = _utf16_units(prefix)
+        if cum[n] - cum[start] + used <= limit:             # the rest fits
+            pieces.append(prefix + text[start:])
+            break
+        room = limit - used - _SPLIT_CLOSER_RESERVE
+        end = bisect.bisect_right(cum, cum[start] + room) - 1
+        body_end, next_start, inside, reopen = _plan_cut(
+            text, lines, starts, start, end, min_fill)
+        tries = 0
+        while tries < 8 and not _good_piece_start(text, next_start, reopen):
+            # cut a little earlier instead
+            body_end, next_start, inside, reopen = _plan_cut(
+                text, lines, starts, start, body_end - 1, min_fill)
+            tries += 1
+        body = text[start:body_end].rstrip()
+        if body.strip():
+            if inside:
+                body += "\n" + _FENCE_RE.match(inside).group(1)
+            pieces.append(prefix + body)
+        start = max(next_start, start + 1)
+    return pieces
+
+
+def _split_long_bubbles(bubbles, limit):
+    """`bubbles` with every text bubble cut to fit `limit` (media untouched).
+    Returns (bubbles, number of text bubbles that had to be cut)."""
+    out, cut = [], 0
+    for kind, val in bubbles:
+        if kind != "text":
+            out.append((kind, val))
+            continue
+        pieces = _split_text(val, limit)
+        cut += len(pieces) > 1
+        out.extend(("text", piece) for piece in pieces)
+    return out, cut
+
+
 def _pending_msgs_readonly(state_dir):
     """Messages waiting in ilink-pending.json: a count (a missing or empty
     file is 0), or None when the file cannot be read as a queue. Unlike
@@ -7282,9 +7505,28 @@ def cmd_reply(to_user_id, texts, key, ctx=None, as_json=False, guard=True,
     if n == 0:
         print("REPLY_EMPTY: nothing to send")
         return 1
+    limit = _reply_text_limit()
+    # Fewest bubbles this reply can possibly become once long text is cut. A
+    # reply that cannot fit the allowed number is refused as it is, before any
+    # work is spent cutting it.
+    fewest = sum(-(-_utf16_units(v) // limit) if k == "text" else 1
+                 for k, v in bubbles)             # (text is never blank here)
+    if fewest > REPLY_MAX_BUBBLES:
+        if fewest == n:               # no text is over the limit: the plain refusal
+            print(f"REPLY_TOO_MANY:{n} bubbles (at most {REPLY_MAX_BUBBLES}); "
+                  "merge some of them")
+        else:
+            print(f"REPLY_TOO_MANY:at least {fewest} bubbles (at most "
+                  f"{REPLY_MAX_BUBBLES}; text is cut at {limit} characters); "
+                  "shorten it, merge bubbles, or send the long part as a file")
+        return 2
+    bubbles, cut = _split_long_bubbles(bubbles, limit)
+    n = len(bubbles)
     if n > REPLY_MAX_BUBBLES:
         print(f"REPLY_TOO_MANY:{n} bubbles (at most {REPLY_MAX_BUBBLES}); "
-              "merge some of them")
+              + (f"long text was cut at {limit} characters, shorten it or "
+                 "send the long part as a file" if cut
+                 else "merge some of them"))
         return 2
     # Refuse the whole reply up front: a bad last bubble must not leave the
     # first ones already delivered.
@@ -7311,6 +7553,9 @@ def cmd_reply(to_user_id, texts, key, ctx=None, as_json=False, guard=True,
     if not ctx:
         print("NO_CONTEXT_TOKEN")
         return 1
+    if cut:
+        print(f"REPLY_SPLIT:{cut} long text bubble(s) cut at {limit} characters; "
+              f"{n} bubble(s) in all", flush=True)
     for i, (kind, val) in enumerate(bubbles, 1):
         bubble_key = key if n == 1 else f"{key}-{i}"
         _touch_processing_lease()
