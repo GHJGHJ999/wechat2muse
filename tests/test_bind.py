@@ -19,6 +19,7 @@ polling stays deny-by-default throughout.
 import contextlib
 import fcntl
 import io
+import itertools
 import json
 import os
 import sys
@@ -26,6 +27,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-bind-")
@@ -365,6 +367,32 @@ class BindDriverLockTest(unittest.TestCase):
             self.assertEqual(json.load(f)["cursor"], "BUF-1")
         with open(ilink.SEEN_FILE) as f:
             self.assertEqual(f.read(), "{broken")
+
+    def test_window_closes_on_time_whatever_the_wall_clock_does(self):
+        # The wall clock jumps back an hour on every read (NTP step, VM
+        # resume). The window in which the first sender becomes the
+        # owner is a duration: it must close after wait_secs, never
+        # stay open longer than the deployer was told (AGENTS.md: "never
+        # widen it").
+        class Runaway(BaseException):
+            pass
+
+        started = time.monotonic()
+        inner = self.api
+
+        def guarded(*args, **kwargs):
+            if time.monotonic() - started > 10:
+                raise Runaway("the bind window never closed")
+            return inner(*args, **kwargs)
+
+        ilink.api = guarded
+        ticks = itertools.count()
+        with mock.patch.object(ilink.time, "time",
+                               lambda: 1.7e9 - 3600.0 * next(ticks)):
+            code, out = run_bind(wait_secs=1)
+        self.assertEqual(code, 3)
+        self.assertIn("BIND_TIMEOUT", out)
+        self.assertLess(time.monotonic() - started, 5)
 
 
 

@@ -48,6 +48,7 @@ _pin_paths()
 class StatsTests(unittest.TestCase):
     def setUp(self):
         _pin_paths()
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for base in (DATA_DIR, STATE_DIR):
             for name in os.listdir(base):
                 path = os.path.join(base, name)
@@ -63,7 +64,7 @@ class StatsTests(unittest.TestCase):
         return rc, buf.getvalue()
 
     def _write(self, name, content):
-        with open(os.path.join(DATA_DIR, name), "w") as f:
+        with open(os.path.join(DATA_DIR, name), "w", encoding="utf-8") as f:
             f.write(content)
 
     def test_full_snapshot(self):
@@ -92,7 +93,7 @@ class StatsTests(unittest.TestCase):
                 f.write(b"x" * size)
         self._write("session.json", json.dumps(
             {"bot_token": "TOK", "login_at": now - 3600}))
-        with open(os.path.join(STATE_DIR, "ilink-pending.json"), "w") as f:
+        with open(os.path.join(STATE_DIR, "ilink-pending.json"), "w", encoding="utf-8") as f:
             json.dump({"msgs": [{}, {}]}, f)
         rc, out = self._run()
         self.assertEqual(rc, 0)
@@ -105,7 +106,7 @@ class StatsTests(unittest.TestCase):
         self.assertIn("STATS queue: 2 pending", out)
 
     def test_corrupt_queue_reported_not_counted(self):
-        with open(os.path.join(STATE_DIR, "ilink-pending.json"), "w") as f:
+        with open(os.path.join(STATE_DIR, "ilink-pending.json"), "w", encoding="utf-8") as f:
             f.write("{invalid")
         rc, out = self._run()
         self.assertEqual(rc, 0)

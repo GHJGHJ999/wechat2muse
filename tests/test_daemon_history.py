@@ -64,7 +64,7 @@ class DaemonHistoryTest(unittest.TestCase):
 
     def test_history_is_persisted(self):
         self.assertEqual(daemon.llm_reply("u1", "你好"), "好的")
-        with open(daemon.HISTORY_FILE) as f:
+        with open(daemon.HISTORY_FILE, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual(saved["u1"], [
             {"role": "user", "content": "你好"},
@@ -86,13 +86,13 @@ class DaemonHistoryTest(unittest.TestCase):
     def test_histories_are_per_user(self):
         daemon.llm_reply("u1", "甲")
         daemon.llm_reply("u2", "乙")
-        with open(daemon.HISTORY_FILE) as f:
+        with open(daemon.HISTORY_FILE, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual(saved["u1"][0]["content"], "甲")
         self.assertEqual(saved["u2"][0]["content"], "乙")
 
     def test_corrupt_history_file_starts_fresh(self):
-        with open(daemon.HISTORY_FILE, "w") as f:
+        with open(daemon.HISTORY_FILE, "w", encoding="utf-8") as f:
             f.write("{not json")
         daemon._history = None
         self.assertEqual(daemon.llm_reply("u1", "hi"), "好的")

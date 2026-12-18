@@ -56,7 +56,9 @@ the command to finish:
   a fresh window; repeat until it succeeds or the user says stop. The
   first sender inside a window wins by design, which is only safe while
   the deployer is present and the bot is brand new — never leave a bind
-  window running unattended, and never widen it.
+  window running unattended, and never widen it. (The 600 seconds are
+  timed on a monotonic clock: a wall-clock step — NTP, a VM resume —
+  can neither stretch the window nor cut it short.)
 - `BIND_WELCOME_FAILED:<n>` — the owner IS already bound (`owner.json`
   is written), but a welcome bubble failed to send. Just re-run
   `ilink.py bind`: it resumes the unsent bubbles and finishes the
@@ -260,6 +262,14 @@ atomic `mv`. When woken, handle the batch under this contract:
   so a large clock jump can shift a retry earlier or later.
 - Never manually retry a failed send; the client already retries once with
   the same client_id.
+- A body the bridge refuses is never sent: `ilink.py send` / `proactive`
+  print a `SEND_TEXT_*` marker and exit 1 — before the ledger or the
+  network is touched, with one `refused` line in the audit log —
+  for an empty body (`SEND_TEXT_EMPTY`), a body starting with `--`
+  (`SEND_TEXT_LOOKS_LIKE_FLAG`: a flag slid into the text slot, usually
+  a missing `-` placeholder) or bytes that are not valid UTF-8
+  (`SEND_TEXT_INVALID`: a mis-encoded pipe or file). Fix the composing
+  step and send the corrected text; do not retry the same bytes.
 - Send with an idempotency key: when replying to a batch, pass the
   batch's first message's `message_id` as `--key` to `ilink.py send`
   (e.g. `ilink.py send <to> <ctx> - --key <message_id>`). A repeated
@@ -428,13 +438,22 @@ claim was wrong for these locks).
   later.
 - Send ledger damage: if `health` reports the send ledger corrupt
   (or `ledger_corrupt.json` exists in the data dir), keyed sends
-  fail closed until an operator fixes it. Standard recovery: inspect
-  `send_ledger.json`, then move it away — the ledger rebuilds empty
-  and sends resume. That move LOSES the dedupe history: every old
+  fail closed until an operator fixes it. The ledger is the SQLite
+  database `send_ledger.db` (plus its `-wal` / `-shm` siblings);
+  releases before 1.4 kept it in `send_ledger.json`, which is imported
+  once and renamed `send_ledger.json.migrated`. Standard recovery:
+  inspect it with `python3 ilink.py ledger-dump` (all entries as JSON,
+  or `LEDGER_CORRUPT:<reason>`), then move the database away —
+  `send_ledger.db` together with `send_ledger.db-wal` and
+  `send_ledger.db-shm` — and the ledger rebuilds empty and sends
+  resume. That move LOSES the dedupe history: every old
   key forgets it was sent, so a retry of an old key may deliver a
   second time. Only do it after checking the audit log
   (`send_audit.jsonl`) for what actually went out, and never
-  auto-delete or auto-quarantine the damaged file.
+  auto-delete or auto-quarantine the damaged file. `ilink.py rollback`
+  exports the ledger back to `send_ledger.json` before restoring an
+  older release (and refuses, changing nothing, when the ledger is
+  damaged).
 - Hook liveness: the watch script touches `ilink-heartbeat` in the
   hook state dir on every run, and `ilink.py watchdog` (default: 30
   minutes stale) is the dead-man's switch for it — the dispatcher runs it
@@ -468,6 +487,15 @@ claim was wrong for these locks).
   start the service + the keeper cron; the hook yields automatically.
   Rollback is just `systemctl stop ilink-daemon` + remove the keeper
   cron — the hook resumes polling on its next run (lock free).
+  Two timing facts worth knowing when you operate it: a stop signal
+  (SIGTERM from `systemctl stop|restart`, or SIGINT) ends the daemon
+  at once even in the middle of the ~35 s long poll — the unanswered
+  poll is simply asked again after the restart, nothing is lost — and
+  once a worker claims a batch (the atomic `mv`) the daemon polls again
+  within ~50 ms instead of idling out a fixed 2 s. At every start it
+  also deletes the `*.tmp-<pid>-*` files a killed writer left behind
+  (older than an hour and with a dead writer pid), logging
+  `SWEPT_TMP` to `ilink-daemon.log`.
 - Keeper (`examples/muse-hook/ilink-keeper.sh`, run by the dispatcher
   every round):
   (a) restores a missing unit from the home backup and starts an

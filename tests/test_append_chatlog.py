@@ -43,6 +43,7 @@ _pin_paths()
 class AppendChatlogTests(unittest.TestCase):
     def setUp(self):
         _pin_paths()
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
@@ -56,7 +57,7 @@ class AppendChatlogTests(unittest.TestCase):
         return rc, buf.getvalue()
 
     def _read(self):
-        with open(self.chatlog) as f:
+        with open(self.chatlog, encoding="utf-8") as f:
             return f.read()
 
     def test_creates_file_and_adds_newlines(self):
@@ -69,7 +70,7 @@ class AppendChatlogTests(unittest.TestCase):
             "[2026-12-10 10:00] 用户：你好\n[2026-12-10 10:00] 我：你好呀\n")
 
     def test_appends_to_existing_file(self):
-        with open(self.chatlog, "w") as f:
+        with open(self.chatlog, "w", encoding="utf-8") as f:
             f.write("[2026-12-09 09:00] 用户：旧\n")
         rc, out = self._run("[2026-12-10 10:00] 用户：新")
         self.assertEqual(rc, 0)
@@ -124,7 +125,7 @@ class AppendChatlogTests(unittest.TestCase):
             seed.append("[%s-05 10:00] 用户：旧消息 %d" % (past_month, i))
         for i in range(5):
             seed.append("[%s-01 09:00] 用户：本月 %d" % (now, i))
-        with open(self.chatlog, "w") as f:
+        with open(self.chatlog, "w", encoding="utf-8") as f:
             f.write("\n".join(seed) + "\n")
 
         def _append_lines(n, tag):
@@ -160,7 +161,7 @@ class AppendChatlogTests(unittest.TestCase):
         for name in os.listdir(DATA_DIR):
             if name == "chatlog.md" or (name.startswith("chatlog-")
                                         and name.endswith(".md")):
-                with open(os.path.join(DATA_DIR, name)) as f:
+                with open(os.path.join(DATA_DIR, name), encoding="utf-8") as f:
                     got.extend(line.rstrip("\n") for line in f if line.strip())
         want = list(seed)
         for k in range(8):

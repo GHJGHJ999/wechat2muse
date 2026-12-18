@@ -72,6 +72,7 @@ def run_smoke(no_send=False, to_user_id=None):
 class SmokeTest(unittest.TestCase):
     def setUp(self):
         _pin_paths()
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

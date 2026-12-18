@@ -744,6 +744,7 @@ class HookUmaskTest(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+            proc.stdout.close()
 
 
 if __name__ == "__main__":

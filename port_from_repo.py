@@ -109,7 +109,9 @@ def _prune_backups(target, keep=PORT_BACKUP_KEEP):
 
 
 def _read_file(path):
-    with open(path) as f:
+    # ilink.py is UTF-8 (em dashes, CJK in comments): never rely on the
+    # host's locale encoding (GBK / cp1252 hosts cannot decode it).
+    with open(path, encoding="utf-8") as f:
         return f.read()
 
 
@@ -131,7 +133,7 @@ def port(target_dir):
         "repo BRIDGE comment changed; update this script, do not port blind")
     text = text.replace(REPO_BRIDGE_BLOCK, prod_bridge_line)
     text = text.replace(REPO_BRIDGE_COMMENT, prod_bridge_comment)
-    with open(prod, "w") as f:
+    with open(prod, "w", encoding="utf-8") as f:
         f.write(text)
     py_compile.compile(prod, doraise=True)
     print("py_compile OK")

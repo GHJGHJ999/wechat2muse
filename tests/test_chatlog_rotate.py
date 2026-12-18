@@ -40,6 +40,7 @@ _pin_paths()
 class RotateChatlogTests(unittest.TestCase):
     def setUp(self):
         _pin_paths()
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
@@ -53,12 +54,12 @@ class RotateChatlogTests(unittest.TestCase):
         return rc, buf.getvalue()
 
     def _read(self, path):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return f.read()
 
     def test_archives_past_months_keeps_current_and_undated(self):
         today = time.strftime("%Y-%m-%d", time.localtime())
-        with open(self.chatlog, "w") as f:
+        with open(self.chatlog, "w", encoding="utf-8") as f:
             f.write("[2000-01-05 10:00] 用户：old january\n")
             f.write("[2000-02-05 10:00] 我：old february\n")
             f.write(f"[{today} 10:00] 用户：new\n")
@@ -81,7 +82,7 @@ class RotateChatlogTests(unittest.TestCase):
         # chatlog replace: the retry must not duplicate lines
         # (review 2026-12-10, P2 — the old append-then-replace
         # archived the same lines twice on retry).
-        with open(self.chatlog, "w") as f:
+        with open(self.chatlog, "w", encoding="utf-8") as f:
             f.write("[2000-01-05 10:00] 用户：old january\n")
             f.write("[2000-01-06 10:00] 用户：second line\n")
         real_replace = os.replace
@@ -108,7 +109,7 @@ class RotateChatlogTests(unittest.TestCase):
 
     def test_genuine_duplicate_lines_archive_twice(self):
         line = "[2000-01-05 10:00] 用户：same line\n"
-        with open(self.chatlog, "w") as f:
+        with open(self.chatlog, "w", encoding="utf-8") as f:
             f.write(line)
             f.write(line)
         rc, out = self._run()
@@ -118,7 +119,7 @@ class RotateChatlogTests(unittest.TestCase):
 
     def test_second_run_is_nothing(self):
         today = time.strftime("%Y-%m-%d", time.localtime())
-        with open(self.chatlog, "w") as f:
+        with open(self.chatlog, "w", encoding="utf-8") as f:
             f.write("[2000-01-05 10:00] 用户：old\n")
             f.write(f"[{today} 10:00] 用户：new\n")
         self._run()

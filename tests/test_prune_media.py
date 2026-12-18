@@ -52,6 +52,7 @@ class PruneMediaTest(unittest.TestCase):
         ilink.BRIDGE = DATA_DIR
         ilink.MEDIA_DIR = os.path.join(DATA_DIR, "media")
         ilink.QUOTE_CACHE_FILE = os.path.join(DATA_DIR, "quote_cache.json")
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

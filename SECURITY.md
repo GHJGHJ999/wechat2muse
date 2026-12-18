@@ -35,8 +35,10 @@ commit them or paste their contents into an issue or PR:
 - `ilink-pending.json` / `ilink-processing.json` (in the hook state
   dir, `~/hooks/state` by default) — queued batches with message
   text and `context_token` values in cleartext.
-- `send_ledger.json` / `send_audit.jsonl` — send history and
-  idempotency keys.
+- `send_ledger.db*` (`send_ledger.json` before 1.4) / `send_audit.jsonl`
+  — send history and idempotency keys. `quote_cache.db*`
+  (`quote_cache.json` before 1.4) — the text of recently quoted
+  messages.
 - `*.bak-*` backup files and `AGENTS.md.new` — copies of the bridge
   code / contract; the backups sit next to the data dir.
 - The hook state directory as a whole (`~/hooks/state` by default)

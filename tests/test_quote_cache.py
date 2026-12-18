@@ -80,6 +80,11 @@ def run_cmd(func, *args):
 
 
 def read_json(name):
+    if name == "quote_cache.json":
+        # The cache lives in SQLite now: read it through the store's API.
+        cache = ilink._load_quote_cache()
+        return {"by_id": dict(cache["by_id"]),
+                "by_svr": dict(cache["by_svr"])}
     path = os.path.join(DATA_DIR, name)
     if not os.path.exists(path):
         return {}
@@ -100,6 +105,7 @@ class QuoteCacheTest(unittest.TestCase):
         ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
         ilink.QUOTE_CACHE_FILE = os.path.join(DATA_DIR, "quote_cache.json")
         ilink.QUOTE_CACHE_LOCK_FILE = os.path.join(DATA_DIR, "quote_cache.lock")
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

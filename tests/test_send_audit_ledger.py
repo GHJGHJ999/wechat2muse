@@ -15,6 +15,7 @@ Run from the repo root:
 """
 import contextlib
 import io
+import itertools
 import json
 import os
 import sys
@@ -41,7 +42,9 @@ def _pin_paths(testcase):
         json.dump({"bot_token": "tok"}, f)
     with open(ilink.CONTACTS_FILE, "w") as f:
         json.dump({"u1": {"context_token": "ctx-1"}}, f)
-    for p in (ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE):
+    ilink._db_forget_all()  # Windows cannot delete an open database
+    for p in (ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE,
+              *ilink._db_files()):
         try:
             os.remove(p)
         except FileNotFoundError:
@@ -83,6 +86,19 @@ class AuditTest(unittest.TestCase):
         # Audit carries no message text.
         with open(ilink.SEND_AUDIT_FILE) as f:
             self.assertNotIn("hi", f.read())
+
+    def test_elapsed_ms_ignores_a_wall_clock_that_steps_back(self):
+        # The audited round-trip time is a duration: an NTP step or VM
+        # resume (here: back an hour at every read) must not turn it
+        # into a huge negative number.
+        ticks = itertools.count()
+        with mock.patch.object(ilink, "api", return_value={"code": 0, "message_id": "mid-1"}), \
+                mock.patch.object(ilink.time, "time",
+                                  lambda: 1.7e9 - 3600.0 * next(ticks)):
+            code, out = _run(ilink.cmd_send, "u1", "ctx-1", "hi")
+        self.assertEqual(code, 0)
+        elapsed = _audit_lines()[0]["elapsed_ms"]
+        self.assertTrue(0 <= elapsed < 5000, elapsed)
 
     def test_send_app_error_audited(self):
         with mock.patch.object(ilink, "api",
@@ -173,8 +189,7 @@ class LedgerTest(unittest.TestCase):
                 mock.patch.object(time, "sleep"):
             code, out = _run(ilink.cmd_send, "u1", "ctx-1", "hi", key="m-2")
         self.assertEqual(code, 1)
-        with open(ilink.SEND_LEDGER_FILE) as f:
-            ent = json.load(f)["m-2"]
+        ent = ilink._load_send_ledger().to_dict()["m-2"]
         self.assertEqual(ent["status"], "intent")
         failed_cid = api.call_args[0][2]["msg"]["client_id"]
         with mock.patch.object(ilink, "api",

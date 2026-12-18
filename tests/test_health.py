@@ -73,6 +73,7 @@ class HealthTest(unittest.TestCase):
         ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
         ilink.SEND_LEDGER_FILE = os.path.join(DATA_DIR, "send_ledger.json")
         os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

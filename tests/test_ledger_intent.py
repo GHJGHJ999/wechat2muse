@@ -45,8 +45,9 @@ def _pin_paths(testcase):
         json.dump({"bot_token": "tok"}, f)
     with open(ilink.CONTACTS_FILE, "w") as f:
         json.dump({"u1": {"context_token": "ctx-1"}}, f)
+    ilink._db_forget_all()  # Windows cannot delete an open database
     for p in (ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE,
-              ilink.SEND_LEDGER_LOCK_FILE):
+              ilink.SEND_LEDGER_LOCK_FILE, *ilink._db_files()):
         try:
             os.remove(p)
         except FileNotFoundError:
@@ -61,10 +62,10 @@ def _run(func, *args, **kwargs):
 
 
 def _ledger():
+    # The ledger lives in SQLite now: read it through the store's own API.
     try:
-        with open(ilink.SEND_LEDGER_FILE) as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
+        return ilink._load_send_ledger().to_dict()
+    except ilink.LedgerCorrupt:
         return {}
 
 
@@ -82,18 +83,18 @@ class IntentTest(unittest.TestCase):
             calls.append(args[2]["msg"]["client_id"])
             return {"code": 0, "message_id": "mid-1"}
 
-        # NOTE: per-thread stdout capture is not used here on purpose:
-        # redirect_stdout swaps a process-global stream, so two racing
-        # threads cannot each own their output. Codes + API count +
-        # ledger state prove the serialization instead.
+        # stdout is captured ONCE, around both threads, from here:
+        # redirect_stdout swaps a process-global stream, so each thread
+        # entering its own redirect would restore the other's buffer on
+        # exit and leave sys.stdout pointing at a StringIO.
         codes = []
 
         def worker():
-            with contextlib.redirect_stdout(io.StringIO()):
-                codes.append(ilink.cmd_send("u1", "ctx-1", "hi",
-                                            key="k-race"))
+            codes.append(ilink.cmd_send("u1", "ctx-1", "hi", key="k-race"))
 
-        with mock.patch.object(ilink, "api", side_effect=slow_api):
+        out = io.StringIO()
+        with mock.patch.object(ilink, "api", side_effect=slow_api), \
+                contextlib.redirect_stdout(out):
             threads = [threading.Thread(target=worker) for _ in range(2)]
             for t in threads:
                 t.start()
@@ -102,6 +103,9 @@ class IntentTest(unittest.TestCase):
         self.assertFalse(any(t.is_alive() for t in threads))
         self.assertEqual(sorted(codes), [0, 0])
         self.assertEqual(len(calls), 1)
+        # one thread sent; the other found the sent entry and said so
+        self.assertEqual(out.getvalue().count("SEND_ALREADY_SENT"), 1)
+        self.assertEqual(out.getvalue().count("SEND_OK"), 1)
         self.assertEqual(_ledger()["k-race"]["status"], "sent")
 
     def test_crash_before_mark_reuses_client_id(self):
@@ -217,7 +221,7 @@ class LedgerTtlTest(unittest.TestCase):
         self.assertEqual(client_id, "c-old")
         self.assertFalse(already)
         self.assertEqual(
-            json.load(open(ilink.SEND_LEDGER_FILE))["k"]["status"],
+            _ledger()["k"]["status"],
             "unknown")
 
     def test_prune_keeps_old_sent_drops_old_intent(self):

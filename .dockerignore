@@ -2,5 +2,6 @@ data/
 __pycache__/
 .git/
 tests/
+bench/
 examples/
 *.md

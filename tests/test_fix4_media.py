@@ -15,6 +15,7 @@ import base64
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import sys
@@ -131,6 +132,21 @@ class TotalTimeoutTest(unittest.TestCase):
         self.assertFalse(complete)
         self.assertLess(len(data), 1000)
         self.assertGreater(len(data), 0)
+
+    def test_budget_ignores_a_wall_clock_that_steps_back(self):
+        # NTP step / VM resume: the wall clock jumps back an hour on
+        # every read. The budget is a duration — the slow drip must
+        # still be cut off after 150 ms, not run to the end.
+        resp = _FakeResp([b"x" * 100] * 10,
+                         headers={"Content-Length": "1000"}, delay=0.05)
+        urllib.request.urlopen = lambda req, timeout=None: resp
+        ticks = itertools.count()
+        with mock.patch.object(ilink.time, "time",
+                               lambda: 1.7e9 - 3600.0 * next(ticks)):
+            _, data, _, complete = ilink._http_get_range(
+                "https://cdn.example/drip", total_timeout=0.15)
+        self.assertFalse(complete)
+        self.assertLess(len(data), 1000)
 
     def test_normal_read_still_completes(self):
         resp = _FakeResp([b"abc", b"def"],
@@ -507,6 +523,7 @@ class PruneBatchRefsTest(unittest.TestCase):
 
     def setUp(self):
         _pin_paths(self)
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

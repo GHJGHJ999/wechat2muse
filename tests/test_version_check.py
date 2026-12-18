@@ -88,6 +88,7 @@ class VersionCheckTest(unittest.TestCase):
         ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
         ilink.VERSION_CHECK_CACHE_FILE = os.path.join(
             DATA_DIR, "version_check_cache.json")
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

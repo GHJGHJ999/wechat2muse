@@ -40,8 +40,9 @@ def _pin_paths(testcase):
         json.dump({"bot_token": "tok"}, f)
     with open(ilink.CONTACTS_FILE, "w") as f:
         json.dump({"u1": {"context_token": "ctx-1"}}, f)
+    ilink._db_forget_all()  # Windows cannot delete an open database
     for p in (ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE,
-              ilink.SEND_LEDGER_LOCK_FILE):
+              ilink.SEND_LEDGER_LOCK_FILE, *ilink._db_files()):
         try:
             os.remove(p)
         except FileNotFoundError:
@@ -56,10 +57,10 @@ def _run(func, *args, **kwargs):
 
 
 def _ledger():
+    # The ledger lives in SQLite now: read it through the store's own API.
     try:
-        with open(ilink.SEND_LEDGER_FILE) as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
+        return ilink._load_send_ledger().to_dict()
+    except ilink.LedgerCorrupt:
         return {}
 
 

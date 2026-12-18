@@ -86,6 +86,7 @@ class MediaDeferredTest(unittest.TestCase):
         ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
         ilink.QUOTE_CACHE_FILE = os.path.join(DATA_DIR, "quote_cache.json")
         ilink.QUOTE_CACHE_LOCK_FILE = os.path.join(DATA_DIR, "quote_cache.lock")
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

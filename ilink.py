@@ -35,7 +35,8 @@ Usage:
   ilink.py update-to <tag> [--hook-dir <dir>]  # install a release tag: download + verify first, then atomic swap with backups (exit 0 ok / 1 fail)
   ilink.py update-offer-check [owner_id]  # validate the update_offer marker: fresh (24h) + sender is a notified owner (exit 0 valid / 1 invalid; run before installing on a bare 'yes')
   ilink.py stats  # offline snapshot: today's exchanges/sends, ledger, quote cache, media, session, queue (exit 0)
-  ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
+  ilink.py ledger-dump [--key <id>]  # print the send ledger as JSON (the old send_ledger.json shape); --key: one entry (exit 0 ok / 1 corrupt or absent)
+  ilink.py preflight  # pre-login env check: Python, cryptography, sqlite, network, writable dirs (exit 0 ok / 1 fail)
   ilink.py proactive-video <to> <path>    # proactive video via cached ctx
   ilink.py proactive-voice <to> <path> <playtime_ms>   # DISABLED: channel silently drops outbound voice; use proactive-file (wav)
 
@@ -55,10 +56,12 @@ Usage:
 """
 import base64
 from collections import Counter
+from collections.abc import Mapping, MutableMapping
 import contextlib
 from datetime import datetime
+import errno
 import functools
-import inspect
+import http.client
 import io
 import ipaddress
 import json
@@ -66,12 +69,15 @@ import os
 import random
 import re
 import secrets
+import select
 import signal
+import socket
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -79,7 +85,70 @@ try:
 except ImportError:  # Windows has no fcntl: the ledger lock degrades
     fcntl = None  # to a no-op there (single-process use is unaffected).
 
-BASE_URL = "https://ilinkai.weixin.qq.com"
+# Windows opens a raw os.open() descriptor in TEXT mode: every "\n" a later
+# os.write() sends becomes "\r\n". Downloaded media and the QR image are
+# binary, so the flag is OR-ed into every os.open() whose descriptor gets
+# raw os.write() calls. (os.fdopen()/open() set binary mode themselves.)
+# It does not exist on POSIX, where there is nothing to switch off.
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
+DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+
+
+def _endpoint_from_env(var, default):
+    """Base URL of the iLink API / media CDN, overridable from the
+    environment (ILINK_BASE_URL / ILINK_CDN_BASE_URL).
+
+    The override exists so a sandbox run — benchmarks, chaos experiments,
+    CI, a local mock server — can be pointed away from production
+    without editing code, and, more importantly, without any chance of
+    touching the real host. The API URL receives the bot token, so the
+    rules are strict:
+      * https://host[:port][/path] is accepted for any host (an
+        operator-chosen gateway or reverse proxy);
+      * http:// is accepted for loopback only (127.0.0.0/8, ::1,
+        localhost), where the token never leaves the machine;
+      * no userinfo, query or fragment; one trailing slash is dropped.
+    A malformed value is FATAL (exit 2) rather than silently ignored:
+    whoever typed a sandbox URL must never end up talking to the real
+    server because of a typo. Unset or empty means the default."""
+    raw = os.environ.get(var)
+    if raw is None or not raw.strip():
+        return default
+    raw = raw.strip()
+    why = None
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        parts.port  # noqa: B018  (raises ValueError on a bad port)
+    except ValueError as e:
+        why = f"unparseable ({e})"
+    else:
+        if parts.scheme not in ("http", "https"):
+            why = "scheme must be https (or http on loopback)"
+        elif not host:
+            why = "no host"
+        elif parts.username is not None or parts.password is not None:
+            why = "userinfo is not allowed"
+        elif parts.query or parts.fragment:
+            why = "query/fragment is not allowed"
+        elif parts.scheme == "http":
+            try:
+                loopback = (host == "localhost"
+                            or ipaddress.ip_address(host).is_loopback)
+            except ValueError:
+                loopback = False
+            if not loopback:
+                why = "plain http is only accepted for loopback hosts"
+    if why:
+        print(f"ILINK_ENDPOINT_INVALID:{var}:{why}", file=sys.stderr)
+        sys.exit(2)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+
+
+BASE_URL = _endpoint_from_env("ILINK_BASE_URL", DEFAULT_BASE_URL)
 # Data directory (session token, contacts cache, downloaded media).
 # Override with the ILINK_DATA_DIR environment variable. Everything in here is
 # PRIVATE (the session file is a login credential) — never commit it.
@@ -152,21 +221,40 @@ MEDIA_DOWNLOAD_TOTAL_TIMEOUT_SECS = 300
 # Downloads share the same cap (M3): an inbound item larger than this
 # is refused before its ciphertext can exhaust poll's memory.
 MEDIA_DIR = os.path.join(BRIDGE, "media")
-CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+CDN_BASE_URL = _endpoint_from_env("ILINK_CDN_BASE_URL", DEFAULT_CDN_BASE_URL)
 
 # MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
 ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
 ITEM_KEY = {2: "image_item", 3: "voice_item", 4: "file_item", 5: "video_item"}
 
 
-def _aes_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
+def _aes_ecb_decrypt_buf(ciphertext, key):
+    """AES-128-ECB decrypt + PKCS7 unpad into ONE buffer (a bytearray).
+
+    The one-shot form (update()+finalize(), then unpadder.update()+
+    finalize()) allocates and copies the whole payload several times, so
+    a 100 MiB media file peaked at a multiple of its size in RAM. Here
+    update_into() decrypts straight into a single buffer and only the
+    final 16-byte block goes through the library's own unpadder, so the
+    padding rules (and their ValueError) are the library's, unchanged:
+    PKCS7 validation only ever looks at the last block."""
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.padding import PKCS7
-    cipher = Cipher(algorithms.AES(key), modes.ECB())
-    dec = cipher.decryptor()
-    padded = dec.update(ciphertext) + dec.finalize()
+    dec = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    n = len(ciphertext)
+    out = bytearray(n + 15)  # update_into wants len(data) + block - 1
+    done = dec.update_into(ciphertext, out)
+    dec.finalize()  # ValueError unless n is a whole number of blocks
+    keep = max(0, done - 16)
     unpadder = PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+    tail = unpadder.update(bytes(out[keep:done])) + unpadder.finalize()
+    out[keep:keep + len(tail)] = tail
+    del out[keep + len(tail):]
+    return out
+
+
+def _aes_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
+    return bytes(_aes_ecb_decrypt_buf(ciphertext, key))
 
 
 def _parse_aes_key(aes_key_b64: str) -> bytes:
@@ -358,8 +446,10 @@ def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
             # cap, not the leftover allowance (H-10).
             cap = MEDIA_MAX_BYTES if limit is None else limit + start
         complete = True
-        last_beat = time.time()
-        read_started = time.time()
+        # Durations on the monotonic clock: a wall-clock step must not
+        # end a healthy download early or let a slow drip run on.
+        last_beat = time.monotonic()
+        read_started = last_beat
         try:
             while True:
                 chunk = r.read(65536)
@@ -367,14 +457,14 @@ def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
                     break
                 chunks.append(chunk)
                 got += len(chunk)
-                if time.time() - last_beat >= 10:
+                if time.monotonic() - last_beat >= 10:
                     _beat(on_progress)
-                    last_beat = time.time()
+                    last_beat = time.monotonic()
                 if got > cap:
                     err = _MediaTooLarge(f"{got}>{cap}")
                     err.http_status = status
                     raise err
-                if time.time() - read_started >= total_timeout:
+                if time.monotonic() - read_started >= total_timeout:
                     # Slow drip past the total budget: stop and let
                     # the caller treat this as an incomplete read
                     # (resume/retry), instead of blocking for hours.
@@ -559,7 +649,7 @@ def download_media_item(item: dict, item_type: int, on_progress=None):
     if not ciphertext:
         print(f"MEDIA_ERROR:empty download last={last_err}", file=sys.stderr, flush=True)
         return None, "empty"
-    plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
+    plaintext = _aes_ecb_decrypt_buf(ciphertext, aes_key)
     # M-31: check descriptor integrity fields when present. The
     # field's exact semantics are unconfirmed live (section 6 item
     # 9): it may describe the plaintext or the ciphertext, so a
@@ -571,9 +661,12 @@ def download_media_item(item: dict, item_type: int, on_progress=None):
         md5_expected = md5_expected.strip()
         if re.fullmatch(r"[0-9a-fA-F]{32}", md5_expected):
             import hashlib
-            plain_md5 = hashlib.md5(plaintext).hexdigest()
-            cipher_md5 = hashlib.md5(ciphertext).hexdigest()
-            if md5_expected.lower() not in (plain_md5, cipher_md5):
+            want = md5_expected.lower()
+            # Plaintext first; the ciphertext pass (another ~40 ms per
+            # 32 MiB) only runs when the field turned out to describe
+            # the ciphertext instead.
+            if (hashlib.md5(plaintext).hexdigest() != want
+                    and hashlib.md5(ciphertext).hexdigest() != want):
                 print("MEDIA_ERROR:md5 mismatch",
                       file=sys.stderr, flush=True)
                 return None, "md5_mismatch"
@@ -617,20 +710,29 @@ def download_media_item(item: dict, item_type: int, on_progress=None):
             f"{int(time.time())}_{secrets.token_hex(3)}.{ext}")
         tmp = f"{cand}.tmp-{os.getpid()}"
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY,
+                         0o600)
         except FileExistsError:
             continue
+        failed = True
         try:
-            os.write(fd, plaintext)
+            _write_all(fd, plaintext)
             os.fsync(fd)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+            failed = False
         finally:
-            os.close(fd)
+            # Close BEFORE removing the half-written tmp file: Windows
+            # refuses to unlink a file that is still open, which used to
+            # leave an orphan .tmp-<pid> behind on every failed write.
+            try:
+                os.close(fd)
+            except OSError:
+                if not failed:
+                    raise  # a close error after a clean write is a failed save
+            if failed:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         # M-02 collision re-roll: os.replace would silently
         # overwrite a same-named earlier file, so link the tmp file
         # into place instead — os.link fails with EEXIST when the
@@ -755,7 +857,7 @@ def _fetch_media_file_locked(path, heartbeat=None, should_stop=None):
     """
     try:
         st = os.stat(path)
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             batch = json.load(f)
     except (OSError, ValueError) as e:
         print(f"FETCH_MEDIA_ERROR:cannot read {path}: {e}",
@@ -859,7 +961,7 @@ def _fetch_media_file_locked(path, heartbeat=None, should_stop=None):
     # Durable write via _atomic_write (flush + fsync + dir fsync):
     # this is the landed batch — a power loss must not lose it while
     # the cursor was already committed (review 2026-12-10, round 3).
-    _atomic_write(path, lambda f: json.dump(batch, f, ensure_ascii=False))
+    _atomic_write(path, _json_writer(batch, ensure_ascii=False))
     return (ready, failed, retrying)
 
 
@@ -905,21 +1007,18 @@ def _quote_referenced_media_paths():
     than _load_quote_cache on purpose — that loader degrades to
     empty for poll/send, where a lost quote is harmless; for prune
     an empty set means deleting live files."""
-    try:
-        with open(QUOTE_CACHE_FILE) as f:
-            data = json.load(f)
-    except FileNotFoundError:
+    if not os.path.exists(QUOTE_CACHE_FILE) \
+            and not os.path.exists(_quote_db_path()):
         return set(), set()
-    except (OSError, ValueError) as e:
+    try:
+        conn = _quote_conn(strict=True)
+        rows = conn.execute("SELECT media_path FROM by_id"
+                            " WHERE media_path IS NOT NULL").fetchall()
+    except ValueError:
+        raise
+    except Exception as e:
         raise ValueError(f"quote cache unreadable: {e}")
-    if not isinstance(data, dict):
-        raise ValueError("quote cache is not an object")
-    by_id = data.get("by_id") if isinstance(data.get("by_id"), dict) else {}
-    paths = set()
-    for ent in by_id.values():
-        p = (ent or {}).get("media_path")
-        if p:
-            paths.add(os.path.abspath(p))
+    paths = {os.path.abspath(r[0]) for r in rows}
     return paths, {os.path.basename(p) for p in paths}
 
 
@@ -935,7 +1034,7 @@ def _batch_referenced_media_paths(state_dir):
     for name in ("ilink-pending.json", "ilink-processing.json"):
         p = os.path.join(state_dir, name)
         try:
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 data = json.load(f)
         except FileNotFoundError:
             continue
@@ -1052,7 +1151,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # release — a forgotten bump makes every deployment report itself
 # outdated forever, since the check compares this constant with the
 # latest release tag.
-VERSION = "1.3.3"
+VERSION = "1.4.0"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
@@ -1197,7 +1296,7 @@ def _load_version_notify():
     deliberately ignored — subscriptions are opt-in from scratch, so
     every owner gets at most one notice per tag after subscribing."""
     try:
-        with open(VERSION_NOTIFY_FILE) as f:
+        with open(VERSION_NOTIFY_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         return {}
@@ -1227,7 +1326,65 @@ def _fsync_dir(dirpath):
         os.close(fd)
 
 
-def _atomic_write(path, writer, mode=0o600):
+def _write_all(fd, data):
+    """os.write until every byte is out.
+
+    A bare os.write may return a SHORT count (disk nearly full, a
+    signal, a size limit) without raising; the media save ignored the
+    return value, so a short write left a truncated file that was then
+    linked into place as if it were the downloaded media. A write that
+    makes no progress at all is an error, not an endless loop."""
+    view = memoryview(data)
+    while len(view):
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(errno.EIO, "write made no progress")
+        view = view[n:]
+
+
+def _json_writer(obj, **kw):
+    """writer(f) for _atomic_write: serialise `obj` with the C encoder
+    and hand it to the file in ONE write.
+
+    json.dump(obj, f) streams through the pure-Python iterencode — one
+    f.write() per token — and was ~88% of the time of a keyed send once
+    the quote cache and ledger had grown (profile 2026-12-18: 257 ms
+    for a 10k-entry cache vs ~6 ms with json.dumps). The bytes written
+    are identical, so every reader (including the hook's jq) is
+    unaffected. Serialising here, before the tmp file exists, also means
+    an unserialisable object fails without leaving a tmp file behind."""
+    text = json.dumps(obj, **kw)
+    return lambda f: f.write(text)
+
+
+_IS_WINDOWS = os.name == "nt"
+_REPLACE_RETRY_SECS = 1.0  # Windows only: how long a busy target is retried
+
+
+def _replace_file(src, dst):
+    """os.replace(src, dst). Windows refuses it with PermissionError for
+    as long as anyone — a second writer mid-replace, a reader, the
+    virus scanner or the search indexer — has the destination open, and
+    that is gone a few milliseconds later; one writer losing that race
+    must not fail a state write that would succeed on a retry. So there
+    it is retried with a short backoff, for at most _REPLACE_RETRY_SECS
+    (a real permission problem still surfaces, just that much later).
+    Everywhere else a failure is final, as before."""
+    if not _IS_WINDOWS:
+        return os.replace(src, dst)
+    delay = 0.001
+    give_up = time.monotonic() + _REPLACE_RETRY_SECS
+    while True:
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if time.monotonic() >= give_up:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.05)
+
+
+def _atomic_write(path, writer, mode=0o600, durable=True, errors=None):
     """Atomically replace path with writer(f) output.
 
     The tmp name carries pid + thread id: two writers used to share
@@ -1246,7 +1403,19 @@ def _atomic_write(path, writer, mode=0o600):
     directory is fsynced after it, so a power loss cannot leave a
     landed batch on disk-but-unwritten while the cursor was already
     committed. The cost is one fsync per write — the daemon writes
-    state about once per poll round, which is immaterial here."""
+    state about once per poll round, which is immaterial here.
+
+    durable=False skips both fsyncs but keeps the write atomic (tmp +
+    rename: a reader sees the old or the new file, never a torn one).
+    It is for best-effort files that are rewritten constantly and can
+    be rebuilt or are only evidence — the daemon status heartbeat,
+    capped logs — where a power loss may lose the last update but must
+    not pay ~3 ms of disk flushes on every round. Anything the
+    exactly-once / no-message-lost chain depends on keeps the default.
+
+    errors is the text-encoding error handler (strict when None). The
+    chatlog passes "surrogateescape" so a stray byte that is not UTF-8
+    is written back exactly as it was read."""
     tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
     fd = None
     created = False
@@ -1261,15 +1430,22 @@ def _atomic_write(path, writer, mode=0o600):
         # files that deliberately keep the default mode).
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         created = True
-        with os.fdopen(fd, "w") as f:
+        # newline="": write "\n" as "\n". The default text-mode
+        # translation turns it into "\r\n" on Windows, which silently
+        # changes a file's bytes every time its own content is passed
+        # back through here (a trimmed log grew a "\r" per round).
+        with os.fdopen(fd, "w", encoding="utf-8", errors=errors,
+                       newline="") as f:
             fd = None  # fdopen owns the descriptor from here
             writer(f)
             f.flush()
-            os.fsync(f.fileno())
+            if durable:
+                os.fsync(f.fileno())
         if mode is not None and mode != 0o600:
             os.chmod(tmp, mode)
-        os.replace(tmp, path)
-        _fsync_dir(os.path.dirname(path) or ".")
+        _replace_file(tmp, path)
+        if durable:
+            _fsync_dir(os.path.dirname(path) or ".")
     except Exception:
         # L-23: a failed write (disk full, fsync error) used to
         # leave the *.tmp-<pid>-<tid> file behind; unlink it so a
@@ -1289,6 +1465,351 @@ def _atomic_write(path, writer, mode=0o600):
         raise
 
 
+# What a write that was killed mid-way leaves behind: "<file>.tmp-<pid>"
+# (the media save) or "<file>.tmp-<pid>-<thread>" (_atomic_write).
+_ORPHAN_TMP_RE = re.compile(r".+\.tmp-(\d+)(?:-\d+)?")
+ORPHAN_TMP_MIN_AGE = 3600  # seconds: no live write takes anywhere near this
+
+
+def _pid_alive(pid):
+    """True when a process with this id exists (or cannot be told apart
+    from one). Conservative by design: it is only ever used to KEEP a
+    file. Never signals on Windows, where os.kill(pid, 0) terminates
+    the process instead of probing it."""
+    if _IS_WINDOWS:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # EPERM: it exists, it is just not ours
+    return True
+
+
+def _sweep_orphan_tmp(*dirs, min_age=ORPHAN_TMP_MIN_AGE):
+    """Delete the temp files that a process killed in the middle of an
+    atomic write left in `dirs` (not recursive). Returns how many.
+
+    Every state write goes through a temp file and a rename, so a kill
+    (OOM, `systemctl restart`, a container stop) between the two leaves
+    one "<file>.tmp-<pid>-<thread>" behind — a few kilobytes, harmless
+    until a crash-looping service has left thousands. A file goes only
+    when it is BOTH older than `min_age` (a live write takes
+    milliseconds) AND its writer's pid is gone; a pid that was reused
+    only ever makes the file stay longer. Symlinks, directories and
+    anything not named like our temp files are never touched."""
+    swept = 0
+    now = time.time()
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            m = _ORPHAN_TMP_RE.fullmatch(name)
+            if m is None:
+                continue
+            path = os.path.join(d, name)
+            try:
+                st = os.lstat(path)
+                if (st.st_mode & 0o170000) != 0o100000:  # not a regular file
+                    continue
+                if now - st.st_mtime < min_age or _pid_alive(int(m.group(1))):
+                    continue
+                os.unlink(path)
+                swept += 1
+            except (OSError, ValueError, OverflowError):
+                continue
+    return swept
+
+
+# path -> [size_after_our_last_append, line_count, inode]. A per-process
+# hint for _append_capped_log, never trusted blindly: it is only used
+# when the file's size and inode still match what our own last write
+# left behind, otherwise the file is recounted.
+_LOG_TRACK = {}
+
+
+def _count_newlines(path):
+    """Number of newline bytes in `path` (0 when unreadable)."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().count(b"\n")
+    except OSError:
+        return 0
+
+
+def _append_capped_log(path, text, cap):
+    """Append `text` (one line ending in "\\n") to `path` and keep only
+    the newest `cap` lines. Raises OSError when the append itself fails
+    — callers decide whether that matters (both current callers
+    swallow it: logs never change an outcome).
+
+    The old shape re-read the WHOLE file after every single append just
+    to count lines, i.e. O(file) work on every audit row and every
+    daemon log line. Now the append is one O_APPEND write (atomic with
+    respect to other appenders for these small rows) plus a cached line
+    count: when the file's size and inode still equal what our own last
+    append left, the count is bumped without touching the file; any
+    mismatch (another process appended, someone trimmed or replaced
+    it) falls back to a recount, so the hint can only ever cost time,
+    never correctness. Over the cap the file is rewritten with the
+    newest `cap` lines through a non-durable _atomic_write (tmp +
+    rename, readers never see a torn file; these logs are best-effort
+    evidence, not part of the exactly-once chain — fsyncing a trim would
+    cost ~3 ms per row once the log is full). Concurrent trims may drop
+    each other's newest rows; that was always true of this unlocked
+    read-then-rewrite and stays accepted for an audit log."""
+    # backslashreplace: a lone surrogate (an id that was not UTF-8 on the
+    # command line) lands as the six characters \udcff — which inside the
+    # JSON rows is exactly the escape a JSON reader turns back into the
+    # same character. The row used to be lost to an encode error, then
+    # written with a "?", both of which hide what was sent to whom.
+    data = text.encode("utf-8", "backslashreplace")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BINARY, 0o600)
+    try:
+        _write_all(fd, data)
+        st = os.fstat(fd)
+        if st.st_mode & 0o077:
+            # Created by an older version (0644): tighten, as the old
+            # per-append chmod did — but only when actually needed.
+            try:
+                os.fchmod(fd, 0o600)
+            except (OSError, AttributeError):
+                pass
+    finally:
+        os.close(fd)
+    track = _LOG_TRACK.get(path)
+    if (track is not None and track[2] == st.st_ino
+            and track[0] + len(data) == st.st_size):
+        track[0] = st.st_size
+        track[1] += 1
+    else:
+        track = [st.st_size, _count_newlines(path), st.st_ino]
+        _LOG_TRACK[path] = track
+    if track[1] <= cap:
+        return
+    try:
+        with open(path, "rb") as f:
+            lines = f.read().splitlines(True)
+    except OSError:
+        _LOG_TRACK.pop(path, None)
+        return
+    keep = b"".join(lines[-cap:]).decode("utf-8", "replace")
+    _atomic_write(path, lambda f: f.write(keep), durable=False)
+    try:
+        st = os.stat(path)
+        _LOG_TRACK[path] = [st.st_size, min(len(lines), cap), st.st_ino]
+    except OSError:
+        _LOG_TRACK.pop(path, None)
+
+
+# --- SQLite plumbing ---------------------------------------------------------
+# The send ledger and the quote cache used to be single JSON files that every
+# operation loaded, mutated and rewrote WHOLE: O(entries) parse + O(entries)
+# encode + two fsyncs per keyed send or poll round. With a month of traffic
+# (a 15k-entry ledger, a 10k-entry cache) that was ~250 ms per send, ~90% of
+# it JSON. They are now SQLite databases, so an operation touches only the
+# rows it needs. What is GUARANTEED did not change — the ledger still fails
+# closed and persists an intent durably before any API call (see _LedgerBook),
+# the cache still degrades to empty (see the quote-cache section) — only what
+# it costs.
+
+DB_SCHEMA_VERSION = 1
+_SQLITE = None
+_DB_TLS = threading.local()
+
+
+def _sqlite():
+    """The sqlite3 module, imported on first use so commands that never
+    touch a database (an unkeyed send, health --offline, ...) do not
+    pay for loading it."""
+    global _SQLITE
+    if _SQLITE is None:
+        import sqlite3
+        _SQLITE = sqlite3
+    return _SQLITE
+
+
+def _db_is_corrupt(exc):
+    """True when `exc` says the database FILE is unusable (not a
+    database, malformed image) as opposed to a transient or
+    environmental failure (locked, disk full, read-only, I/O error).
+    SQLite reports corruption as the bare DatabaseError; every
+    transient condition arrives as one of its subclasses
+    (OperationalError and friends)."""
+    sq = _sqlite()
+    return (isinstance(exc, sq.DatabaseError)
+            and not isinstance(exc, (sq.OperationalError, sq.IntegrityError,
+                                     sq.ProgrammingError, sq.InternalError,
+                                     sq.NotSupportedError, sq.DataError)))
+
+
+def _db_is_busy(exc):
+    """True for lock contention: SQLITE_BUSY / SQLITE_LOCKED surface as
+    OperationalError('database is locked') after the busy timeout."""
+    sq = _sqlite()
+    return (isinstance(exc, sq.OperationalError)
+            and ("locked" in str(exc).lower() or "busy" in str(exc).lower()))
+
+
+def _db_connect(path, schema, synchronous):
+    """Open (creating it if needed) the WAL-mode database at `path` and
+    make sure the schema is there.
+
+    * A -wal / -journal left beside a missing or empty main file (the
+      operator moved the .db away but not its siblings) is NOT cleaned
+      up here: SQLite itself discards a log whose database has no pages
+      — a stale log never resurrects old rows (pinned by
+      test_stale_wal_beside_a_missing_database_is_not_resurrected) —
+      and an unlink from this side could race a concurrent creator that
+      has just opened its own fresh -wal/-shm.
+    * The file is created 0600 from the first byte (the ledger holds
+      recipient ids; SQLite copies the main file's mode to -wal/-shm).
+    * WAL gives one fsync per durable commit instead of the rollback
+      journal's several. If the filesystem cannot do WAL (no shared
+      memory), SQLite stays in its previous journal mode and the store
+      still works, only with more fsyncs.
+    * `synchronous` is FULL for the ledger (a commit is on disk before
+      it returns) and NORMAL for the cache (atomic and consistent
+      after a crash, but the last commits may be lost on power loss)."""
+    sq = _sqlite()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))  # no-op if present
+    conn = sq.connect(path, timeout=LOCK_ACQUIRE_TIMEOUT, isolation_level=None)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        conn.execute(f"PRAGMA synchronous={synchronous}")
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    for stmt in schema:
+                        conn.execute(stmt)
+                    conn.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+        elif conn.execute("PRAGMA user_version").fetchone()[0] > DB_SCHEMA_VERSION:
+            # Written by a NEWER release: do not guess at its layout.
+            raise sq.DatabaseError(
+                f"unsupported database schema version in {path}")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _db_handle(path, schema, synchronous):
+    """This thread's connection to `path`, opened on first use and
+    reused for the life of the thread (a CLI process makes one; the
+    daemon keeps its own). Revalidated against the file's identity on
+    every call — one stat — because the path can stop naming the file
+    we opened: the operator moves the database away to rebuild it, a
+    test wipes the data dir. A connection to an unlinked inode would
+    keep reading and writing a ghost, so it is dropped and the path is
+    reopened (a fresh, empty database). Never shared across fork()."""
+    conns = getattr(_DB_TLS, "conns", None)
+    if conns is None:
+        conns = _DB_TLS.conns = {}
+    pid = os.getpid()
+    try:
+        st = os.stat(path)
+        ident = (st.st_dev, st.st_ino)
+    except OSError:
+        ident = None
+    cached = conns.get(path)
+    if cached is not None:
+        conn, cached_ident, cached_pid = cached
+        if cached_pid == pid and ident is not None and ident == cached_ident:
+            return conn
+        del conns[path]
+        if cached_pid == pid:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    conn = _db_connect(path, schema, synchronous)
+    st = os.stat(path)
+    conns[path] = (conn, (st.st_dev, st.st_ino), pid)
+    return conn
+
+
+def _db_forget(path):
+    """Close and drop this thread's cached connection to `path`."""
+    conns = getattr(_DB_TLS, "conns", None)
+    cached = conns.pop(path, None) if conns else None
+    if cached is not None and cached[2] == os.getpid():
+        try:
+            cached[0].close()
+        except Exception:
+            pass
+
+
+def _db_forget_all():
+    """Close and drop every connection this thread has cached. An open
+    database file cannot be deleted or renamed on Windows, so whoever
+    wipes or moves the stores (the tests' reset helpers, an operator
+    script run in-process) lets go of them first. Connections that
+    belonged to threads which have since exited are released with
+    their thread's storage, which can wait for the cycle collector,
+    so run it once."""
+    import gc
+    conns = getattr(_DB_TLS, "conns", None)
+    for path in list(conns or ()):
+        _db_forget(path)
+    gc.collect()
+
+
+@contextlib.contextmanager
+def _db_write_txn(conn):
+    """One write transaction: BEGIN IMMEDIATE (take the write lock up
+    front, so a busy database fails here, not halfway through) …
+    COMMIT, or ROLLBACK if anything — including the COMMIT — raises."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+
+
+def _db_files():
+    """Every file that makes up the ledger and quote-cache databases
+    (main file, WAL, shared-memory index, rollback journal): what an
+    operator moves away together to rebuild them, and what a test wipes
+    between cases."""
+    return [db + suffix for db in (_ledger_db_path(), _quote_db_path())
+            for suffix in ("", "-wal", "-shm", "-journal")]
+
+
+def _db_quarantine(path):
+    """Move a damaged database (and its -wal/-shm/-journal) aside as
+    <path>.corrupt-<epoch>-<pid> so a fresh one can be created, keeping
+    the evidence. Best effort; returns the new name or None."""
+    stamp = f"{int(time.time())}-{os.getpid()}"
+    moved = None
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.replace(path + suffix, f"{path}{suffix}.corrupt-{stamp}")
+            if not suffix:
+                moved = f"{path}.corrupt-{stamp}"
+        except OSError:
+            pass
+    return moved
+
+
 def _json_file_readable(path):
     """True when the file is missing (fresh deploy) or parses as JSON.
     A present-but-unparseable file is corrupt: read-modify-write
@@ -1303,7 +1824,7 @@ def _json_file_readable(path):
     if not os.path.exists(path):
         return True
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             json.load(f)
         return True
     except (OSError, ValueError):
@@ -1317,7 +1838,7 @@ def _save_version_notify(state):
     swallowing that used to hide it (review 2026-12-15, round 4,
     M-23). Callers decide the exit code; never raise here."""
     try:
-        _atomic_write(VERSION_NOTIFY_FILE, lambda f: json.dump(state, f))
+        _atomic_write(VERSION_NOTIFY_FILE, _json_writer(state))
         return True
     except Exception as e:
         print(f"WARNING: version_notify save failed: {type(e).__name__}: "
@@ -1398,7 +1919,7 @@ def _load_version_check_cache():
     """Last successful version-check result, or {} when there is
     none / it is corrupt. Only tag/html_url/body are cached."""
     try:
-        with open(VERSION_CHECK_CACHE_FILE) as f:
+        with open(VERSION_CHECK_CACHE_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -1561,14 +2082,25 @@ def _flock_with_timeout(fd, timeout=None):
     if timeout is None:
         timeout = LOCK_ACQUIRE_TIMEOUT
     deadline = time.monotonic() + timeout
+    # Exponential backoff instead of a fixed 100 ms sleep: a lock held
+    # for a few milliseconds (every ledger/contacts/quote critical
+    # section is) used to cost the loser a full 100 ms nap. Start at
+    # 1 ms, double, and cap at the smaller of 20 ms and the configured
+    # interval — the worst-case wait after a release is now ~20 ms (was
+    # 100 ms) while a long wait costs only ~50 wakeups per second. The
+    # overall timeout semantics are unchanged.
+    delay = 0.001
+    cap = min(LOCK_ACQUIRE_RETRY_INTERVAL, 0.02)
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except BlockingIOError:
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 return False
-            time.sleep(LOCK_ACQUIRE_RETRY_INTERVAL)
+            time.sleep(min(delay, cap, deadline - now))
+            delay = min(delay * 2, cap)
 
 
 def _version_notify_locked(tag, rel):
@@ -1630,7 +2162,7 @@ def _load_update_offer():
     The marker is {tag, owners, offered_at}; it is written by
     version-check --notify when an update notice goes out."""
     try:
-        with open(UPDATE_OFFER_FILE) as f:
+        with open(UPDATE_OFFER_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -1767,6 +2299,7 @@ DAEMON_PENDING_WAIT_SECS = 2  # poll pause while a batch sits unclaimed
 DAEMON_TOKEN_EXPIRED_SLEEP_SECS = 60  # wait between rounds when logged out
 DAEMON_TOKEN_STALE_SLEEP_SECS = 10  # wait between rounds inside the -14 backoff window
 DAEMON_POLL_ERROR_BACKOFF_MAX_SECS = 30
+DAEMON_TYPING_DRAIN_SECS = 5  # stop: wait this long for an in-flight typing call
 DAEMON_LOG_MAX_LINES = 500
 DAEMON_LOCK_RETRIES = 3  # daemon: lock-held start attempts before
 # giving up with exit 2 (fix4 M-16: back off and retry, don't exit on
@@ -2003,7 +2536,7 @@ def _check_contract_without_compare(head, script_path):
     local = os.path.join(os.path.dirname(os.path.abspath(script_path)),
                          "AGENTS.md")
     try:
-        with open(local) as f:
+        with open(local, encoding="utf-8") as f:
             old = f.read()
     except OSError:
         return "CONTRACT:unknown:no-local-agents-md", None
@@ -2082,7 +2615,7 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     # download, so re-verify the spliced source before planning it.
     preserved_bridge = False
     try:
-        with open(script_path) as f:
+        with open(script_path, encoding="utf-8") as f:
             old_src = f.read()
     except OSError:
         old_src = None
@@ -2188,7 +2721,7 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
             backup = None
             if os.path.exists(target):
                 backup = target + f".bak-{head}"
-                with open(target) as f:
+                with open(target, encoding="utf-8") as f:
                     old_content = f.read()
                 # Atomic backup (review 2026-12-15, H-11): never
                 # truncate an existing backup in place — write via
@@ -2208,13 +2741,13 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
             backed.append((target, backup, mode))
             _atomic_write(target,
                           lambda f, c=content: f.write(c), mode=mode)
-        with open(script_path) as f:
+        with open(script_path, encoding="utf-8") as f:
             err = _verify_python_source(f.read())
         if err:
             raise RuntimeError(f"post-verify ilink.py: {err}")
         for kind, target, content in plan:
             if kind in HOOK_SCRIPT_FILES:
-                with open(target) as f:
+                with open(target, encoding="utf-8") as f:
                     err = _verify_shell_source(f.read())
                 if err:
                     raise RuntimeError(f"post-verify {kind}: {err}")
@@ -2283,7 +2816,7 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
 def load_contacts():
     if os.path.exists(CONTACTS_FILE):
         try:
-            with open(CONTACTS_FILE) as f:
+            with open(CONTACTS_FILE, encoding="utf-8") as f:
                 data = json.load(f)
         except Exception as e:
             # Corrupt cache must not crash the whole command: warn on
@@ -2298,7 +2831,7 @@ def load_contacts():
 
 def save_contacts(c):
     os.makedirs(BRIDGE, exist_ok=True)
-    _atomic_write(CONTACTS_FILE, lambda f: json.dump(c, f))
+    _atomic_write(CONTACTS_FILE, _json_writer(c))
 
 
 _contacts_lock_state = threading.local()
@@ -2393,48 +2926,268 @@ def _contacts_merge(updates):
 # send — so a corrupt cache degrades to empty with a stderr warning
 # instead of aborting poll or send.
 
-def _load_quote_cache():
-    """Return {"by_id": {...}, "by_svr": {...}}. Missing or corrupt
-    files read as empty (see above for why this degrades instead of
-    failing closed)."""
+# The cache lives in SQLite (quote_cache.db next to the legacy
+# quote_cache.json, which is imported once and renamed .migrated):
+#   by_id   msg_id -> entry JSON, with `at` and `media_path` lifted into
+#           columns so retention and prune never parse every entry
+#   by_svr  svr_id -> msg_id
+# synchronous=NORMAL: a commit is atomic and the file never corrupts, but
+# the last few commits may be lost on a power cut — fine for a cache whose
+# worst failure is a quote shown without its original.
+_QUOTE_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS by_id ("
+    " mid TEXT PRIMARY KEY, at INTEGER NOT NULL, media_path TEXT,"
+    " ent TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS by_id_at ON by_id(at)",
+    "CREATE INDEX IF NOT EXISTS by_id_media ON by_id(media_path)"
+    " WHERE media_path IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS by_svr ("
+    " svr TEXT PRIMARY KEY, mid TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS by_svr_mid ON by_svr(mid)",
+)
+
+
+def _quote_db_path():
+    p = QUOTE_CACHE_FILE
+    return p[:-5] + ".db" if p.endswith(".json") else p + ".db"
+
+
+def _quote_at(ent):
     try:
-        with open(QUOTE_CACHE_FILE) as f:
+        return int(ent.get("at", 0) or 0)
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return 0
+
+
+def _quote_import_legacy(conn, strict=False):
+    """Fold a pre-SQLite quote_cache.json into the database, once. A
+    damaged legacy file degrades to an empty cache with a warning and
+    is set aside as .corrupt-<epoch>-<pid> (the old code overwrote it
+    on the next save); strict=True (the media prune, which must not run
+    on a guess) raises ValueError instead and touches nothing."""
+    try:
+        with open(QUOTE_CACHE_FILE, encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
     except FileNotFoundError:
-        return {"by_id": {}, "by_svr": {}}
+        return
     except (OSError, ValueError) as e:
+        if strict:
+            raise ValueError(f"quote cache unreadable: {e}")
         print(f"WARNING: corrupt quote cache {QUOTE_CACHE_FILE}: {e}; "
               f"treating as empty", file=sys.stderr, flush=True)
-        return {"by_id": {}, "by_svr": {}}
-    if not isinstance(data, dict):
-        print(f"WARNING: quote cache {QUOTE_CACHE_FILE} is not an object; "
-              f"treating as empty", file=sys.stderr, flush=True)
-        return {"by_id": {}, "by_svr": {}}
+        try:
+            os.replace(QUOTE_CACHE_FILE, f"{QUOTE_CACHE_FILE}.corrupt-"
+                       f"{int(time.time())}-{os.getpid()}")
+        except OSError:
+            pass
+        return
     by_id = data.get("by_id") if isinstance(data.get("by_id"), dict) else {}
     by_svr = data.get("by_svr") if isinstance(data.get("by_svr"), dict) else {}
-    return {"by_id": by_id, "by_svr": by_svr}
+    with _db_write_txn(conn):
+        conn.executemany(
+            "INSERT OR IGNORE INTO by_id (mid, at, media_path, ent)"
+            " VALUES (?, ?, ?, ?)",
+            [(str(m), _quote_at(e), e.get("media_path") or None,
+              json.dumps(e, ensure_ascii=False))
+             for m, e in by_id.items() if isinstance(e, dict)])
+        conn.executemany(
+            "INSERT OR IGNORE INTO by_svr (svr, mid) VALUES (?, ?)",
+            [(str(s), str(m)) for s, m in by_svr.items()])
+        # A mapping to an unknown id is dangling and dropped, as the old
+        # trim did on every save; doing it once here keeps the steady
+        # state free of full scans.
+        conn.execute("DELETE FROM by_svr WHERE mid NOT IN"
+                     " (SELECT mid FROM by_id)")
+    try:
+        os.replace(QUOTE_CACHE_FILE, QUOTE_CACHE_FILE + ".migrated")
+    except OSError:
+        pass
 
 
-def _trim_quote_cache(cache):
-    """Drop expired entries, then oldest-first down to the cap, then
-    drop svr mappings that no longer point at a live entry."""
-    now = int(time.time())
-    by_id = cache["by_id"]
-    for mid in [m for m, e in by_id.items()
-                if now - int(e.get("at", 0) or 0) > QUOTE_CACHE_TTL]:
-        del by_id[mid]
-    if len(by_id) > QUOTE_CACHE_CAP:
-        ordered = sorted(by_id.items(), key=lambda kv: kv[1].get("at", 0))
-        for mid, _ in ordered[:len(by_id) - QUOTE_CACHE_CAP]:
-            del by_id[mid]
-    cache["by_svr"] = {s: m for s, m in cache["by_svr"].items()
-                       if m in by_id}
+def _quote_conn(strict=False, create=True):
+    """Connection to the quote-cache database (legacy file imported
+    first). A damaged database is set aside as .corrupt-<epoch>-<pid>
+    and replaced by an empty one with a single warning — the cache is
+    best effort by design (see above). strict=True never repairs: it
+    raises, for callers that must not act on a silently emptied cache
+    (the media prune). create=False returns None when there is no
+    cache yet, so a lookup never creates one."""
+    path = _quote_db_path()
+    if not create and not os.path.exists(path) \
+            and not os.path.exists(QUOTE_CACHE_FILE):
+        return None
+    for attempt in (1, 2):
+        try:
+            conn = _db_handle(path, _QUOTE_SCHEMA, "NORMAL")
+            if os.path.exists(QUOTE_CACHE_FILE):
+                _quote_import_legacy(conn, strict=strict)
+            return conn
+        except Exception as e:
+            if strict or attempt == 2 or not _db_is_corrupt(e):
+                raise
+            print(f"WARNING: corrupt quote cache {path}: {e}; "
+                  f"treating as empty", file=sys.stderr, flush=True)
+            _db_forget(path)
+            _db_quarantine(path)
 
 
-def _save_quote_cache(cache):
-    _trim_quote_cache(cache)
-    _atomic_write(QUOTE_CACHE_FILE,
-                  lambda f: json.dump(cache, f, ensure_ascii=False))
+def _quote_conn_or_none():
+    """_quote_conn for readers: an unusable cache reads as empty
+    (warning on stderr) instead of failing the poll."""
+    try:
+        return _quote_conn(create=False)
+    except Exception as e:
+        print(f"WARNING: quote cache unreadable: {e}; treating as empty",
+              file=sys.stderr, flush=True)
+        return None
+
+
+class _QuoteMap(Mapping):
+    """Read-only view of one quote-cache table (by_id or by_svr) with
+    the dict interface callers already use: lookups are point queries,
+    nothing is loaded up front, and an unreadable cache reads as empty
+    exactly as the old whole-file loader degraded."""
+
+    def __init__(self, table):
+        self._table = table
+
+    def _query(self, sql, params=()):
+        conn = _quote_conn_or_none()
+        if conn is None:
+            return []
+        try:
+            return conn.execute(sql, params).fetchall()
+        except _sqlite().Error as e:
+            print(f"WARNING: quote cache unreadable: {e}; treating as empty",
+                  file=sys.stderr, flush=True)
+            return []
+
+    def __getitem__(self, key):
+        if self._table == "by_id":
+            rows = self._query("SELECT ent FROM by_id WHERE mid = ?",
+                               (str(key),))
+            if rows:
+                try:
+                    return json.loads(rows[0][0])
+                except ValueError:
+                    pass
+        else:
+            rows = self._query("SELECT mid FROM by_svr WHERE svr = ?",
+                               (str(key),))
+            if rows:
+                return rows[0][0]
+        raise KeyError(key)
+
+    def __iter__(self):
+        col = "mid" if self._table == "by_id" else "svr"
+        return iter([r[0] for r in
+                     self._query(f"SELECT {col} FROM {self._table}")])
+
+    def __len__(self):
+        rows = self._query(f"SELECT COUNT(*) FROM {self._table}")
+        return rows[0][0] if rows else 0
+
+
+class _QuoteCacheView(Mapping):
+    """What _load_quote_cache() returns: {"by_id": ..., "by_svr": ...}
+    as lazy mappings. Building it costs nothing; the database is opened
+    on the first lookup."""
+
+    def __init__(self):
+        self._maps = {"by_id": _QuoteMap("by_id"),
+                      "by_svr": _QuoteMap("by_svr")}
+
+    def __getitem__(self, key):
+        return self._maps[key]
+
+    def __iter__(self):
+        return iter(self._maps)
+
+    def __len__(self):
+        return 2
+
+
+def _load_quote_cache():
+    """Return {"by_id": {...}, "by_svr": {...}} (lazy mappings, see
+    _QuoteCacheView). Missing or corrupt storage reads as empty (see
+    above for why this degrades instead of failing closed)."""
+    return _QuoteCacheView()
+
+
+def _quote_trim(conn, now, new_svrs=()):
+    """Retention, inside the caller's write transaction: drop expired
+    entries, then oldest-first down to the cap, then the svr mappings
+    that no longer point at a live entry. Work is proportional to what
+    is dropped (and to the mappings just added), not to the cache
+    size — the old trim re-sorted every entry on every save."""
+    victims = [r[0] for r in conn.execute(
+        "SELECT mid FROM by_id WHERE at < ?", (now - QUOTE_CACHE_TTL,))]
+    if victims:
+        conn.executemany("DELETE FROM by_id WHERE mid = ?",
+                         [(m,) for m in victims])
+    over = conn.execute("SELECT COUNT(*) FROM by_id").fetchone()[0] \
+        - QUOTE_CACHE_CAP
+    if over > 0:
+        extra = [r[0] for r in conn.execute(
+            "SELECT mid FROM by_id ORDER BY at LIMIT ?", (over,))]
+        conn.executemany("DELETE FROM by_id WHERE mid = ?",
+                         [(m,) for m in extra])
+        victims += extra
+    if victims:
+        conn.executemany("DELETE FROM by_svr WHERE mid = ?",
+                         [(m,) for m in victims])
+    if new_svrs:
+        conn.executemany(
+            "DELETE FROM by_svr WHERE svr = ? AND NOT EXISTS"
+            " (SELECT 1 FROM by_id WHERE by_id.mid = by_svr.mid)",
+            [(s,) for s in new_svrs])
+
+
+def _quote_write(entries, svr_map):
+    """Upsert entries (whole-entry replace, as dict.update did) and
+    svr mappings, then apply retention — one transaction, work
+    proportional to the batch."""
+    conn = _quote_conn()
+    erows = [(str(mid), _quote_at(e), e.get("media_path") or None,
+              json.dumps(e, ensure_ascii=False))
+             for mid, e in (entries or {}).items() if isinstance(e, dict)]
+    srows = [(str(s), str(m)) for s, m in (svr_map or {}).items()]
+    try:
+        with _db_write_txn(conn):
+            if erows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO by_id (mid, at, media_path, ent)"
+                    " VALUES (?, ?, ?, ?)", erows)
+            if srows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO by_svr (svr, mid) VALUES (?, ?)",
+                    srows)
+            _quote_trim(conn, int(time.time()), [s for s, _ in srows])
+    except _sqlite().Error as e:
+        if _db_is_corrupt(e):
+            # Damaged mid-flight: set it aside so the NEXT call starts
+            # from an empty cache instead of tripping on it forever.
+            _db_forget(_quote_db_path())
+            _db_quarantine(_quote_db_path())
+        raise
+
+
+def _quote_patch_media(msg_id, path):
+    """Merge a downloaded media_path into an existing entry: its
+    text/kind must survive (merge, never replace)."""
+    conn = _quote_conn()
+    with _db_write_txn(conn):
+        row = conn.execute("SELECT ent FROM by_id WHERE mid = ?",
+                           (msg_id,)).fetchone()
+        if row is not None:
+            ent = json.loads(row[0])
+            ent["media_path"] = path
+            conn.execute(
+                "UPDATE by_id SET ent = ?, media_path = ? WHERE mid = ?",
+                (json.dumps(ent, ensure_ascii=False), path, msg_id))
+            _quote_trim(conn, int(time.time()))
 
 
 def _quote_cache_upsert(entries, svr_map=None):
@@ -2470,11 +3223,7 @@ def _quote_cache_upsert(entries, svr_map=None):
                         pass
                 fd = None
         try:
-            cache = _load_quote_cache()
-            cache["by_id"].update(entries)
-            if svr_map:
-                cache["by_svr"].update(svr_map)
-            _save_quote_cache(cache)
+            _quote_write(entries, svr_map)
         finally:
             if fd is not None:
                 try:
@@ -2513,11 +3262,7 @@ def _quote_cache_set_media_path(msg_id, path):
                         pass
                 fd = None
         try:
-            cache = _load_quote_cache()
-            ent = cache["by_id"].get(str(msg_id))
-            if ent is not None:
-                ent["media_path"] = path
-                _save_quote_cache(cache)
+            _quote_patch_media(str(msg_id), path)
         finally:
             if fd is not None:
                 try:
@@ -2583,7 +3328,7 @@ SEEN_CAP = 2000  # keep the most recent 2000 ids; older ones roll off
 
 def load_seen():
     try:
-        with open(SEEN_FILE) as f:
+        with open(SEEN_FILE, encoding="utf-8") as f:
             ids = json.load(f)
         return ids if isinstance(ids, list) else []
     except Exception:
@@ -2599,7 +3344,7 @@ def save_seen(ids, keep=SEEN_CAP):
     cursor write followed by a redelivery would slip past the filter
     and duplicate replies."""
     os.makedirs(BRIDGE, exist_ok=True)
-    _atomic_write(SEEN_FILE, lambda f: json.dump(ids[-keep:], f))
+    _atomic_write(SEEN_FILE, _json_writer(ids[-keep:]))
 
 
 def filter_seen(raw_msgs):
@@ -2672,7 +3417,7 @@ def load_owner_ids():
     closed on it (no cursor advance), while recovery paths (re-bind)
     may treat it as unbound."""
     try:
-        with open(os.path.join(BRIDGE, "owner.json")) as f:
+        with open(os.path.join(BRIDGE, "owner.json"), encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         return set()
@@ -2709,7 +3454,7 @@ def note_unknown_sender(from_id):
     senders so a flood cannot grow the file without bound."""
     path = os.path.join(BRIDGE, "unknown_senders.json")
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             book = json.load(f)
     except Exception:
         book = {}
@@ -2725,7 +3470,7 @@ def note_unknown_sender(from_id):
     if len(book) > 100:
         book = dict(sorted(book.items(),
                            key=lambda kv: kv[1].get("last_seen", 0))[-100:])
-    _atomic_write(path, lambda f: json.dump(book, f))
+    _atomic_write(path, _json_writer(book))
 
 
 # --- First-owner binding ----------------------------------------------------
@@ -2777,7 +3522,7 @@ def _bind_lock_path():
 
 
 def _save_json_atomic(path, data):
-    _atomic_write(path, lambda f: json.dump(data, f, ensure_ascii=False))
+    _atomic_write(path, _json_writer(data, ensure_ascii=False))
 
 
 def save_owner(owner_id):
@@ -2787,7 +3532,7 @@ def save_owner(owner_id):
 
 def load_bind_state():
     try:
-        with open(_bind_state_path()) as f:
+        with open(_bind_state_path(), encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -2825,7 +3570,7 @@ def _acquire_bind_lock():
             try:
                 if time.time() - os.path.getmtime(path) > 900:
                     try:
-                        with open(path) as f:
+                        with open(path, encoding="utf-8") as f:
                             old = json.load(f)
                         pid = old.get("pid")
                     except Exception:
@@ -2866,7 +3611,7 @@ def _release_bind_lock(lock):
         pass
     try:
         if token is not None:
-            with open(_bind_lock_path()) as f:
+            with open(_bind_lock_path(), encoding="utf-8") as f:
                 current = json.load(f)
             if current.get("token") != token:
                 return
@@ -3119,9 +3864,12 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
             return 1
         wait_secs = max(0, int(wait_secs))
         print(f"BIND_WAITING:{wait_secs}", flush=True)
-        deadline = time.time() + wait_secs
+        # Monotonic: the window is exactly wait_secs long whatever the
+        # wall clock does — a backward step must never widen the window
+        # in which the first sender becomes the owner.
+        deadline = time.monotonic() + wait_secs
         buf = s.get("cursor", "")
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 data = api("POST", "ilink/bot/getupdates",
                            {"get_updates_buf": buf,
@@ -3129,7 +3877,7 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
                            token=token, timeout=40)
             except Exception as e:
                 print(f"BIND_ERROR:{e}", file=sys.stderr, flush=True)
-                time.sleep(min(2, max(0, deadline - time.time())))
+                time.sleep(min(2, max(0, deadline - time.monotonic())))
                 continue
             if data.get("code") == -14:
                 print("TOKEN_EXPIRED")
@@ -3219,18 +3967,351 @@ def headers(token=None):
     return h
 
 
+# --- HTTP transport: keep-alive pool for the JSON API -----------------------
+# urllib.request.urlopen() opens a brand-new connection for every call:
+# TCP connect plus TLS handshake (two to three network round trips and a
+# certificate-chain verification) before the first byte of the request
+# leaves the machine. The daemon paid that on every long-poll cycle and
+# again, twice, for each typing indicator (getconfig + sendtyping) — i.e.
+# on the critical path between "message arrived" and "cursor committed".
+# The pool keeps HTTP/1.1 connections alive between api() calls. Only
+# api() uses it: media / CDN / GitHub fetches keep the plain urlopen seam
+# (their redirect re-validation and the tests depend on it).
+#
+# Rules, in order of importance:
+#   1. A request is never sent twice behind the caller's back unless it is
+#      idempotent AND provably never produced a response byte on a reused
+#      connection (the peer had silently closed it). sendmessage is never
+#      retried here: the caller's same-client_id retry
+#      (_send_with_network_retry) owns that decision and its audit trail.
+#   2. A pooled connection is reused only while young (HTTP_IDLE_REUSE_SECS)
+#      and only if the peer has not closed it — probed before the request
+#      is written, so the common stale-connection case never fails at all.
+#   3. Anything unusual — a proxy configured for the host, a 3xx answer, a
+#      non-http(s) URL — takes the original urlopen path, so behaviour
+#      there is exactly what it always was.
+#   4. Failures surface as the same exception types urlopen raised
+#      (URLError for connect/send errors, HTTPError for status >= 400,
+#      TimeoutError / http.client errors from the response phase), so every
+#      existing `except` clause and _is_transient_upload_error keep
+#      working.
+HTTP_IDLE_REUSE_SECS = 30  # idle longer than this: close, do not reuse
+# (a NAT/firewall may have dropped a long-idle flow without telling us; a
+# daemon's own poll cycle keeps its connection far younger than this)
+HTTP_POOL_MAX_IDLE = 4
+API_MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # a server-controlled body
+# must not be able to exhaust memory; real getupdates batches are tiny
+HTTP_STATS = {"requests": 0, "connects": 0, "reused": 0,
+              "retried": 0, "legacy": 0}  # cheap counters: tests + benches
+_API_USER_AGENT = "Python-urllib/%d.%d" % sys.version_info[:2]  # as urlopen
+try:  # already imported by urllib.request: no extra start-up cost
+    import ssl as _ssl
+except ImportError:  # Python built without TLS: https falls back to urlopen
+    _ssl = None
+_ssl_ctx = None
+
+
+class _LegacyHttp(Exception):
+    """Internal: this call must take the plain urlopen path."""
+
+
+class _StaleConnection(Exception):
+    """Internal: a reused connection died before any response byte."""
+
+
+def _ssl_context():
+    """One verifying SSLContext for the process (CA bundle parsed once)."""
+    global _ssl_ctx
+    if _ssl_ctx is None:
+        _ssl_ctx = _ssl.create_default_context()
+    return _ssl_ctx
+
+
+def _close_quietly(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+_TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", None)  # Linux only
+
+
+def _quickack(sock):
+    """Ask the kernel to ACK incoming segments at once instead of after
+    the 40 ms delayed-ACK timer (Linux; a no-op elsewhere).
+
+    Why a PERSISTENT connection needs it: a server that writes the
+    response headers and the body in two send() calls (Python's
+    http.server, many app servers behind a naive proxy) has its second,
+    small segment held back by Nagle's algorithm until our ACK for the
+    first one arrives — and a client in 'ping-pong' mode delays that ACK
+    by 40 ms. Measured against such a server: 44 ms per request on a
+    reused connection, 0.25 ms with this flag. A brand-new connection
+    hides the problem (its first segments are ACKed immediately), which
+    is why urlopen-per-call never ran into it; a pool must not trade a
+    handshake for a 40 ms stall per request. The flag is not sticky (the
+    kernel leaves quickack mode by itself), so it is re-armed after each
+    request is written, before the response is awaited."""
+    if _TCP_QUICKACK is not None and sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, _TCP_QUICKACK, 1)
+        except OSError:
+            pass
+
+
+def _peer_closed(sock):
+    """True when an idle pooled socket is no longer usable: the peer
+    closed it (FIN / RST both show up as 'readable' on a socket nobody is
+    reading from) or unexpected bytes are waiting. poll() where it exists
+    (no FD_SETSIZE ceiling), select() otherwise."""
+    try:
+        pending = getattr(sock, "pending", None)  # TLS: buffered plaintext
+        if pending is not None and pending():
+            return True
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(sock, select.POLLIN)
+            return bool(poller.poll(0))
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
+
+
+class _ConnPool:
+    """Idle keep-alive connections keyed by (scheme, host, port). A
+    connection belongs to exactly one caller between take() and give(),
+    so a connection is never shared by two requests at once."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._idle = []  # [(key, conn, monotonic time of last use)]
+
+    def take(self, key):
+        """Newest usable idle connection for `key`, or None."""
+        while True:
+            with self._lock:
+                found = None
+                for i in range(len(self._idle) - 1, -1, -1):
+                    if self._idle[i][0] == key:
+                        found = self._idle.pop(i)
+                        break
+            if found is None:
+                return None
+            _, conn, last_used = found
+            sock = conn.sock
+            if (sock is not None
+                    and time.monotonic() - last_used <= HTTP_IDLE_REUSE_SECS
+                    and not _peer_closed(sock)):
+                return conn
+            _close_quietly(conn)
+
+    def give(self, key, conn):
+        """Return a connection whose response was fully read."""
+        evicted = []
+        with self._lock:
+            self._idle.append((key, conn, time.monotonic()))
+            while len(self._idle) > HTTP_POOL_MAX_IDLE:
+                evicted.append(self._idle.pop(0)[1])
+        for old in evicted:
+            _close_quietly(old)
+
+    def clear(self):
+        """Close every idle connection (tests, shutdown)."""
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for _, conn, _ in idle:
+            _close_quietly(conn)
+
+    def _after_fork_in_child(self):
+        # The sockets are shared with the parent: abandon them without
+        # shutdown()/close() so the parent's connections stay intact.
+        self._lock = threading.Lock()
+        self._idle = []
+
+
+_POOL = _ConnPool()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_POOL._after_fork_in_child)
+
+
+def _proxy_applies(scheme, netloc):
+    """True when urllib would route this URL through a proxy (env vars /
+    system settings, honouring no_proxy). Such calls keep the original
+    urlopen path — CONNECT tunnelling and proxy auth stay urllib's job.
+    When it cannot be determined, assume a proxy: the safe direction."""
+    try:
+        if scheme not in urllib.request.getproxies():
+            return False
+        return not urllib.request.proxy_bypass(netloc)
+    except Exception:
+        return True
+
+
+def _new_connection(scheme, host, port, timeout):
+    HTTP_STATS["connects"] += 1
+    if scheme == "https":
+        return http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=_ssl_context())
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+_PEER_GONE_ERRORS = (ConnectionError,) + (
+    (_ssl.SSLEOFError,) if _ssl is not None else ())
+
+
+def _exchange(conn, method, target, data, hdrs, timeout, retryable):
+    """One request/response on `conn`; the connection is closed on any
+    failure. Returns (status, reason, headers, payload, reusable).
+    `retryable` (a reused connection AND an idempotent request) turns the
+    'peer had already closed it' failures — which happen before any
+    response byte exists — into _StaleConnection for the caller to retry
+    once on a fresh connection."""
+    try:
+        conn.timeout = timeout  # also governs an auto-reconnect
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.request(method, target, body=data, headers=hdrs)
+        except OSError as e:
+            if retryable and not isinstance(e, TimeoutError):
+                raise _StaleConnection() from e
+            raise urllib.error.URLError(e) from None  # as urlopen wraps it
+        _quickack(conn.sock)
+        try:
+            resp = conn.getresponse()
+        except _PEER_GONE_ERRORS as e:  # incl. http.client.RemoteDisconnected
+            if retryable:
+                raise _StaleConnection() from e
+            raise
+        payload = resp.read(API_MAX_RESPONSE_BYTES + 1)
+        if len(payload) > API_MAX_RESPONSE_BYTES:
+            raise ValueError(
+                f"API response larger than {API_MAX_RESPONSE_BYTES} bytes")
+        if resp.length:
+            # read(amt) — unlike the read() urlopen callers used — returns
+            # short data SILENTLY when the peer drops mid-body. A truncated
+            # response must fail exactly as before, and its connection
+            # must never go back to the pool.
+            raise http.client.IncompleteRead(payload, resp.length)
+        # will_close: http.client already closed the connection for us.
+        reusable = not resp.will_close and conn.sock is not None
+        return resp.status, resp.reason, resp.headers, payload, reusable
+    except BaseException:
+        _close_quietly(conn)
+        raise
+
+
+def _http_json(method, url, data, hdrs, timeout, idempotent):
+    """JSON request over the pool. Raises _LegacyHttp for calls that
+    must take the plain urlopen path (see the rules above)."""
+    parts = urllib.parse.urlsplit(url)
+    scheme, host = parts.scheme, parts.hostname
+    if (scheme not in ("http", "https") or not host
+            or (scheme == "https" and _ssl is None)
+            or parts.username is not None or parts.password is not None):
+        raise _LegacyHttp
+    port = parts.port or (443 if scheme == "https" else 80)
+    if _proxy_applies(scheme, parts.netloc):
+        raise _LegacyHttp
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    hdrs = dict(hdrs)
+    hdrs.setdefault("User-Agent", _API_USER_AGENT)
+    hdrs.setdefault("Accept-Encoding", "identity")
+    key = (scheme, host, port)
+    HTTP_STATS["requests"] += 1
+    conn = _POOL.take(key)
+    reused = conn is not None
+    if reused:
+        HTTP_STATS["reused"] += 1
+    else:
+        conn = _new_connection(scheme, host, port, timeout)
+    try:
+        status, reason, resp_headers, payload, reusable = _exchange(
+            conn, method, target, data, hdrs, timeout, reused and idempotent)
+    except _StaleConnection:
+        # The peer had closed the reused connection before our request
+        # reached it. One retry on a FRESH connection (never the pool, so
+        # it cannot be stale itself and nothing here can loop).
+        HTTP_STATS["retried"] += 1
+        conn = _new_connection(scheme, host, port, timeout)
+        status, reason, resp_headers, payload, reusable = _exchange(
+            conn, method, target, data, hdrs, timeout, False)
+    # The exchange completed: the connection is clean whatever the status.
+    if reusable:
+        _POOL.give(key, conn)
+    else:
+        _close_quietly(conn)
+    if 300 <= status < 400:
+        raise _LegacyHttp  # urlopen follows redirects; keep its rules
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, reason, resp_headers,
+                                     io.BytesIO(payload))
+    return _loads_server_json(payload)
+
+
+_SURROGATES_RE = re.compile("[\ud800-\udfff]")
+
+
+def _scrub_surrogates(obj):
+    """`obj` with every lone surrogate — in any string or dict key —
+    replaced by U+FFFD."""
+    if isinstance(obj, str):
+        if obj.isascii():
+            return obj
+        return _SURROGATES_RE.sub("\ufffd", obj)
+    if isinstance(obj, list):
+        return [_scrub_surrogates(v) for v in obj]
+    if isinstance(obj, dict):
+        return {_scrub_surrogates(k): _scrub_surrogates(v)
+                for k, v in obj.items()}
+    return obj
+
+
+def _loads_server_json(raw):
+    """Parse a server response (bytes or text) so that nothing in it can
+    make a later print, file write or database bind raise.
+
+    JSON can spell a lone surrogate ("\\ud800") and Python's parser
+    accepts it, but such a string cannot be encoded as UTF-8. The first
+    place that tried — printing the poll payload, landing the batch,
+    caching a quote — would raise on a message the cursor never moves
+    past, so the same message came back on every poll and the channel
+    stayed wedged until someone edited the server's mailbox by hand. A
+    lone surrogate becomes U+FFFD, the standard replacement; so does a
+    byte that is not UTF-8. Only a response that actually contains a
+    \\ud... escape pays for the walk."""
+    text = (raw.decode("utf-8", "replace")
+            if isinstance(raw, (bytes, bytearray)) else raw)
+    data = json.loads(text)
+    if "\\ud" in text or "\\uD" in text:
+        data = _scrub_surrogates(data)
+    return data
+
+
 def api(method, path, body=None, token=None, timeout=40):
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    hdrs = headers(token)
+    try:
+        return _http_json(
+            method, url, data, hdrs, timeout,
+            idempotent=not path.split("?", 1)[0].endswith("/sendmessage"))
+    except _LegacyHttp:
+        HTTP_STATS["legacy"] += 1
+        req = urllib.request.Request(url, data=data, headers=hdrs,
+                                     method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return _loads_server_json(r.read())
 
 
 def load_session():
     if os.path.exists(SESSION_FILE):
         try:
-            with open(SESSION_FILE) as f:
+            with open(SESSION_FILE, encoding="utf-8") as f:
                 data = json.load(f)
         except Exception as e:
             # Same rule as load_contacts: a corrupt session file degrades
@@ -3245,7 +4326,7 @@ def load_session():
 
 def save_session(s):
     os.makedirs(BRIDGE, exist_ok=True)
-    _atomic_write(SESSION_FILE, lambda f: json.dump(s, f))
+    _atomic_write(SESSION_FILE, _json_writer(s))
 
 
 def _fetch_qrcode():
@@ -3276,9 +4357,10 @@ def _print_qrcode(data):
         # A QR code IS a login credential (scanning it logs in as the
         # bot): create it 0600 from the start, and tighten a
         # pre-existing file too.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_BINARY,
+                     0o600)
         try:
-            os.write(fd, base64.b64decode(b64))
+            _write_all(fd, base64.b64decode(b64))
         finally:
             os.close(fd)
         os.chmod(path, 0o600)
@@ -3381,11 +4463,11 @@ def cmd_login(qrcode, wait_secs=300):
       explicitly asks for a typed code, read one line from stdin and
       resubmit it with the next status poll (best-effort: a server
       that ignores the parameter just keeps polling as before)."""
-    deadline = time.time() + wait_secs
+    deadline = time.monotonic() + wait_secs  # a duration: not the wall clock
     refreshes = 0
     verify_code = None
     from urllib.parse import quote
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         try:
             # L-01: qrcode / verify_code come from the server and
             # are spliced into a query string — quote them so a
@@ -3492,7 +4574,7 @@ def _note_token_stale():
     global _TOKEN_STALE_MEM_FIRST_SEEN
     now = int(time.time())
     try:
-        with open(TOKEN_STALE_FILE) as f:
+        with open(TOKEN_STALE_FILE, encoding="utf-8") as f:
             first = int(json.load(f).get("first_seen", now))
     except Exception:
         # Corrupt/unreadable file, or no file yet: fall back to the
@@ -3501,8 +4583,7 @@ def _note_token_stale():
     try:
         # Already an atomic write (tmp + fsync + replace); the
         # round-4 fix here is only the memory fallback below.
-        _atomic_write(TOKEN_STALE_FILE,
-                      lambda f: json.dump({"first_seen": first}, f))
+        _atomic_write(TOKEN_STALE_FILE, _json_writer({"first_seen": first}))
         _TOKEN_STALE_MEM_FIRST_SEEN = first
     except Exception:
         # Write failed: keep the streak in memory so the -14 streak
@@ -3546,6 +4627,75 @@ def _report_token_status():
     return 2
 
 
+_ITEM_OBJECTS = ("text_item", "voice_item", "image_item", "file_item",
+                 "video_item", "ref_msg")
+_ITEM_TEXT_FIELDS = (("text_item", "text"), ("voice_item", "text"),
+                     ("file_item", "file_name"))
+
+
+def _as_str(v):
+    """A text-like field as text: a number is spelled out, anything else
+    that is not already a string (null, a list, an object) is empty."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return str(v)
+    return ""
+
+
+def _tidy_item(item):
+    """One item_list entry made safe to read, in place (the object is
+    freshly parsed server data nobody else holds): it is a dict, the
+    sub-objects the poll reads (text_item, voice_item, image_item, ...
+    and a ref_msg's message_item / partial_text) are dicts, and the
+    text-like fields are strings. A well-formed item passes through
+    unchanged. An entry that is not an object at all becomes {}: an item
+    of unknown type, which poll already reports as such instead of
+    dropping it."""
+    if not isinstance(item, dict):
+        return {}
+    if isinstance(item.get("type"), (list, dict)):
+        item["type"] = 0  # unhashable: cannot even be looked up by name
+    for name in _ITEM_OBJECTS:
+        v = item.get(name)
+        if v is not None and not isinstance(v, dict):
+            item[name] = {}
+    for name, field in _ITEM_TEXT_FIELDS:
+        sub = item.get(name)
+        if isinstance(sub, dict) and field in sub \
+                and not isinstance(sub[field], str):
+            sub[field] = _as_str(sub[field])
+    for name in ("voice_item", "image_item", "file_item", "video_item"):
+        sub = item.get(name)
+        if isinstance(sub, dict):
+            media = sub.get("media")
+            if media is not None and not isinstance(media, dict):
+                sub["media"] = {}  # download then reports no_aes_key
+    ref = item.get("ref_msg")
+    if isinstance(ref, dict):
+        for name in ("message_item", "partial_text"):
+            v = ref.get(name)
+            if v is not None and not isinstance(v, dict):
+                ref[name] = {}
+    return item
+
+
+def _tidy_msg(m):
+    """A message dict whose item_list is a list of readable items. A
+    malformed item_list (a string, an object, ...) is one unreadable item
+    — never an empty message, because a message that arrived must not
+    vanish — while a missing or empty one stays empty, as it always was.
+    Before this, one such message raised inside poll, and a poll that
+    raises never commits: the same message came back on every round and
+    nothing behind it was ever delivered."""
+    items = m.get("item_list")
+    if isinstance(items, list):
+        m["item_list"] = [_tidy_item(i) for i in items]
+    elif items:
+        m["item_list"] = [{}]
+    return m
+
+
 def _poll_round():
     """One long-poll round, in-process (no stdout, no exit codes).
 
@@ -3570,22 +4720,34 @@ def _poll_round():
     kill the round, so the batch never landed and the cursor never
     committed. The cursor is NOT advanced here — the caller lands the
     batch durably first, then commits (two-phase)."""
+    global _daemon_interruptible
     s = load_session()
     token = s.get("bot_token")
     if not token:
         return "no_token", None
     buf = s.get("cursor", "")
     try:
-        data = api("POST", "ilink/bot/getupdates",
-                   {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
-                   token=token, timeout=40)
+        _daemon_interruptible = True  # the daemon's stop signal may cut this wait
+        try:
+            data = api("POST", "ilink/bot/getupdates",
+                       {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
+                       token=token, timeout=40)
+        finally:
+            _daemon_interruptible = False
     except Exception as e:
         return "poll_error", {"error": str(e)}
+    if not isinstance(data, dict):
+        return "poll_error", {"error": "unexpected response (not an object)"}
     if data.get("code") == -14:
         return _token_stale_report(), None
     if data.get("code", 0) == 0:
         _clear_token_stale()
-    new_buf = data.get("get_updates_buf") or buf
+    new_buf = data.get("get_updates_buf")
+    if not isinstance(new_buf, str) or not new_buf:
+        # A cursor that is not text could never be committed (the commit
+        # block insists on a string), which would wedge every later poll
+        # on the same batch.
+        new_buf = buf
     if not _json_file_readable(SEEN_FILE):
         # Fix4 H-01: a corrupt seen file must fail the round closed,
         # not degrade to an empty dedupe set — the old path treated
@@ -3600,7 +4762,15 @@ def _poll_round():
         print(f"CURSOR_RESET_WARNING: session cursor empty with "
               f"{len(load_seen())} seen ids; old messages may reappear",
               file=sys.stderr)
-    fresh, new_ids = filter_seen(data.get("msgs") or [])
+    raw_msgs = data.get("msgs")
+    if not isinstance(raw_msgs, list):
+        raw_msgs = []
+    # Only objects can be messages. Anything else the server puts in the
+    # list has no sender and no id: skipping it is all that can be done,
+    # and the cursor moves past it with the rest of the batch. (It used
+    # to raise here, on a batch the cursor never moves past.)
+    fresh, new_ids = filter_seen([_tidy_msg(m) for m in raw_msgs
+                                  if isinstance(m, dict)])
     try:
         owners = load_owner_ids()
     except OwnerConfigError as e:
@@ -3916,33 +5086,18 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
             entry["error"] = error
         if elapsed_ms is not None:
             entry["elapsed_ms"] = elapsed_ms
-        # Created 0600 from the first byte (round 4, L-03): os.open with
-        # mode 0600 applies at creation, so there is no 0644 window
-        # between open("a") and a later chmod. The chmod below is kept
-        # for files created before this change (e.g. by an older
-        # version) that may still be 0644.
-        fd = os.open(SEND_AUDIT_FILE,
-                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        try:
-            os.chmod(SEND_AUDIT_FILE, 0o600)
-        except Exception:
-            pass
-        # Trim race (round 4, L-06): this read-then-rewrite trim runs
-        # without a lock, so concurrent writers can lose each other's
-        # rows. That is accepted and documented: the audit log is
-        # best-effort evidence, never a correctness gate for sending,
-        # and holding a lock across a trim would risk blocking sends
-        # on logging. Rows lost here never change a send outcome.
-        try:
-            with open(SEND_AUDIT_FILE) as f:
-                lines = f.readlines()
-        except Exception:
-            return
-        if len(lines) > SEND_AUDIT_CAP:
-            _atomic_write(SEND_AUDIT_FILE,
-                          lambda f: f.writelines(lines[-SEND_AUDIT_CAP:]))
+        # Created 0600 from the first byte (round 4, L-03), tightened if
+        # an older version left it 0644, and trimmed to SEND_AUDIT_CAP
+        # rows — all inside _append_capped_log, which no longer re-reads
+        # the whole file on every row. Trim race (round 4, L-06): the
+        # trim runs without a lock, so concurrent writers can lose each
+        # other's rows. That is accepted and documented: the audit log
+        # is best-effort evidence, never a correctness gate for sending,
+        # and holding a lock across a trim would risk blocking sends on
+        # logging. Rows lost here never change a send outcome.
+        _append_capped_log(SEND_AUDIT_FILE,
+                           json.dumps(entry, ensure_ascii=False) + "\n",
+                           SEND_AUDIT_CAP)
     except Exception:
         pass
 
@@ -3962,7 +5117,7 @@ def _load_delivery_pending():
     aborting the poll round — a missed confirmation is a lost signal,
     never a lost message."""
     try:
-        with open(DELIVERY_PENDING_FILE) as f:
+        with open(DELIVERY_PENDING_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError, OSError):
@@ -4033,8 +5188,8 @@ def _record_delivery_pending(message_id, to_user_id, client_id, kind):
                                 "pending_evicted",
                                 error="cap")
                     del pending[mid]
-            _atomic_write(DELIVERY_PENDING_FILE,
-                          lambda f: json.dump(pending, f))
+            _atomic_write(DELIVERY_PENDING_FILE, _json_writer(pending),
+                              durable=False)
     except Exception:
         pass
 
@@ -4072,8 +5227,8 @@ def _check_delivery_pending(echo_ids, now=None):
                                 ent.get("client_id") or "", "no_echo")
                 for mid in confirmed + unconfirmed:
                     pending.pop(mid, None)
-                _atomic_write(DELIVERY_PENDING_FILE,
-                              lambda f: json.dump(pending, f))
+                _atomic_write(DELIVERY_PENDING_FILE, _json_writer(pending),
+                              durable=False)
             except Exception:
                 pass
             return confirmed, unconfirmed
@@ -4082,26 +5237,25 @@ def _check_delivery_pending(echo_ids, now=None):
 
 
 def _load_send_ledger():
-    """key -> {client_id, at, result}. A missing file reads as empty
-    (fresh deploy). Anything else unusable raises LedgerCorrupt.
+    """The ledger as a dict-shaped `book`: key -> {client_id, at,
+    status, ...}. A missing ledger reads as empty (fresh deploy).
+    Anything else unusable raises LedgerCorrupt.
+
+    The returned _LedgerBook reads through to SQLite one key at a time
+    and stages mutations until _write_send_ledger(book) commits them in
+    a single durable transaction (see the class). Callers keep the
+    load -> mutate -> write shape they always had, but the cost no
+    longer grows with the number of recorded keys.
 
     The corrupt file is deliberately left in place for operator
     inspection — do NOT auto-quarantine-and-continue: quarantining and
     then proceeding would make the very next send see an empty ledger
     again, which is exactly the silent fallback this refuses. Manual
-    recovery: inspect the file, then move it away; the ledger rebuilds
-    empty, and the old keys' dedupe history is lost with it — the
-    accepted cost of a human intervening on a damaged file."""
-    try:
-        with open(SEND_LEDGER_FILE) as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        raise LedgerCorrupt(f"send ledger unreadable: {e}")
-    if not isinstance(data, dict):
-        raise LedgerCorrupt("send ledger is not an object")
-    return data
+    recovery: inspect the ledger (`ilink.py ledger-dump`), then move
+    the database away; the ledger rebuilds empty, and the old keys'
+    dedupe history is lost with it — the accepted cost of a human
+    intervening on a damaged file."""
+    return _LedgerBook(_ledger_conn(create=False))
 
 
 def _record_send_ledger(key, client_id):
@@ -4165,13 +5319,18 @@ def _check_send_ledger(key):
 
 
 def _write_send_ledger(book):
-    """Atomic + durable ledger write (tmp + fsync + replace + dir
-    fsync, via _atomic_write). Raises on failure, on purpose: a ledger
-    write is a correctness gate, not a best-effort log — callers must
-    not treat a failed write as success (a lost intent means a later
-    retry gets a fresh client_id and the server dedupe can no longer
-    cover it)."""
-    _atomic_write(SEND_LEDGER_FILE, lambda f: json.dump(book, f))
+    """Atomic + durable ledger write. For a _LedgerBook this commits
+    its staged changes as ONE transaction (WAL, synchronous=FULL: the
+    commit is on disk before this returns); for a plain dict it
+    replaces the whole ledger with that dict, the old whole-file
+    semantics. Raises on failure, on purpose: a ledger write is a
+    correctness gate, not a best-effort log — callers must not treat a
+    failed write as success (a lost intent means a later retry gets a
+    fresh client_id and the server dedupe can no longer cover it)."""
+    if isinstance(book, _LedgerBook):
+        book.commit()
+    else:
+        _ledger_replace_all(book)
 
 
 def _prune_send_ledger(book, now, keep_unconfirmed=False):
@@ -4184,6 +5343,11 @@ def _prune_send_ledger(book, now, keep_unconfirmed=False):
     # entries whose client_id a later retry must reuse. Resolve/mark
     # therefore prune only expired sent entries (and malformed ones);
     # the plain call keeps the old behaviour for explicit cleanup.
+    if isinstance(book, _LedgerBook):
+        # A SQLite-backed book prunes with one indexed DELETE inside the
+        # commit instead of rebuilding a dict of every entry.
+        book.stage_prune(keep_unconfirmed)
+        return book
     if keep_unconfirmed:
         # Keep every intent (its client_id is still retryable) and
         # every fresh entry; drop only expired sent/unknown entries
@@ -4194,6 +5358,381 @@ def _prune_send_ledger(book, now, keep_unconfirmed=False):
                      or _ledger_entry_is_fresh(v))}
     return {k: v for k, v in book.items()
             if isinstance(v, dict) and _ledger_entry_is_fresh(v)}
+
+
+# --- SQLite-backed send ledger ------------------------------------------------
+# One row per idempotency key. `ent` holds the entry EXACTLY as the JSON
+# object the old file carried (legacy files may contain odd shapes and they
+# must round-trip untouched); `exp` and `pin` are derived from it at write
+# time so pruning is one indexed DELETE instead of a pass over every entry:
+#   exp  epoch at which the entry counts as expired (0: malformed, i.e. the
+#        old prune would have dropped it at once)
+#   pin  1 for an 'intent' — the sends' prune keeps those whatever their age
+_LEDGER_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS ledger ("
+    " key TEXT PRIMARY KEY, ent TEXT NOT NULL,"
+    " exp INTEGER NOT NULL, pin INTEGER NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS ledger_exp ON ledger(exp)",
+)
+_I62 = 1 << 62
+_GONE = object()      # staged deletion / known-absent key
+_UNSET = object()     # key not staged
+
+# Keys are whatever the operator typed after --key. A byte that is not
+# UTF-8 arrives in argv as a lone surrogate (surrogateescape), which
+# the old JSON ledger carried happily as a \udcXX escape but SQLite
+# cannot bind (it stores UTF-8). So that ANY str key round-trips, a
+# key is rewritten at the SQL boundary only: U+F8FF (a private-use
+# code point nobody types) escapes itself as two, and each lone
+# surrogate becomes U+F8FF + "u" + 4 hex digits. Ordinary keys —
+# ASCII, or non-ASCII text without those code points — are stored
+# verbatim, so `sqlite3 send_ledger.db` still shows readable keys and
+# the common case costs one str.isascii() call.
+_KEY_ESC = "\uf8ff"
+_KEY_ODD_RE = re.compile("[\ud800-\udfff\uf8ff]")
+_KEY_UNESC_RE = re.compile("\uf8ff(?:\uf8ff|u([0-9a-f]{4}))")
+
+
+def _kenc_one(m):
+    c = m.group()
+    return _KEY_ESC * 2 if c == _KEY_ESC else f"{_KEY_ESC}u{ord(c):04x}"
+
+
+def _kenc(key):
+    """The form of a ledger key that SQLite can store (see _KEY_ESC)."""
+    if key.isascii():
+        return key
+    return _KEY_ODD_RE.sub(_kenc_one, key)
+
+
+def _kdec_one(m):
+    h = m.group(1)
+    return _KEY_ESC if h is None else chr(int(h, 16))
+
+
+def _kdec(stored):
+    """Inverse of _kenc."""
+    if _KEY_ESC not in stored:
+        return stored
+    return _KEY_UNESC_RE.sub(_kdec_one, stored)
+
+
+def _ledger_db_path():
+    """Database path, derived from SEND_LEDGER_FILE so the legacy name
+    stays the one configuration point (tests and deployments pin it):
+    send_ledger.json -> send_ledger.db."""
+    p = SEND_LEDGER_FILE
+    return p[:-5] + ".db" if p.endswith(".json") else p + ".db"
+
+
+def _ledger_exists():
+    """True when a ledger exists in either format (database or a
+    not-yet-imported legacy JSON file)."""
+    return os.path.exists(_ledger_db_path()) or os.path.exists(SEND_LEDGER_FILE)
+
+
+def _ledger_damaged_path():
+    """The file an operator should inspect when the ledger is reported
+    corrupt: a pending legacy JSON file if one exists (that is what
+    failed to import), otherwise the database."""
+    return SEND_LEDGER_FILE if os.path.exists(SEND_LEDGER_FILE) \
+        else _ledger_db_path()
+
+
+def _ledger_at(ent):
+    try:
+        return int(ent.get("at", 0)) if isinstance(ent, dict) else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _ledger_exp_pin(ent):
+    """(exp, pin) for an entry — the same freshness rule as
+    _ledger_entry_is_fresh, evaluated once at write time: an entry is
+    stale exactly when exp <= now."""
+    if not isinstance(ent, dict):
+        return 0, 0
+    pin = 1 if ent.get("status") == "intent" else 0
+    try:
+        at = int(ent.get("at", 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0, pin
+    if _ledger_entry_is_sent(ent):
+        ttl = SEND_LEDGER_SENT_TTL
+    elif _ledger_entry_is_unknown(ent):
+        ttl = SEND_LEDGER_UNKNOWN_TTL
+    else:
+        ttl = SEND_LEDGER_INTENT_TTL
+    return max(-_I62, min(_I62, at + ttl)), pin
+
+
+def _ledger_keeps(ent, keep_unconfirmed):
+    """The prune rule for ONE entry — what the dict comprehensions in
+    _prune_send_ledger keep."""
+    if not isinstance(ent, dict):
+        return False
+    if keep_unconfirmed and ent.get("status") == "intent":
+        return True
+    return _ledger_entry_is_fresh(ent)
+
+
+def _ledger_db_error(e, load=False):
+    """Translate a sqlite3 failure on a ledger operation (always
+    raises). A damaged database file is LedgerCorrupt — fail closed,
+    exactly like an unparseable JSON ledger was. Lock contention is a
+    TimeoutError (the caller reports a lock/ledger error and the retry
+    reuses the intent), never "corrupt". When LOADING, any other
+    failure also means "cannot read the ledger" (the old open() ->
+    OSError -> LedgerCorrupt rule); when COMMITTING, it propagates
+    as-is (disk full, read-only, I/O) so the caller reports a failed
+    write — the ledger itself is not known to be damaged."""
+    if _db_is_corrupt(e):
+        raise LedgerCorrupt(f"send ledger unreadable: {e}") from e
+    if _db_is_busy(e):
+        raise TimeoutError(f"send ledger busy: {e}") from e
+    if load:
+        raise LedgerCorrupt(f"send ledger unreadable: {e}") from e
+    raise e
+
+
+def _ledger_conn(create=True):
+    """This thread's connection to the ledger database, with any
+    legacy send_ledger.json imported first. Raises LedgerCorrupt when
+    the ledger cannot be used: callers must fail closed, never fall
+    back to an empty ledger.
+
+    create=False returns None when no ledger exists yet (neither the
+    database nor a legacy file), so merely LOOKING at the ledger never
+    brings one into existence: health's "ledger missing but the audit
+    log exists" check — the symptom of a wiped data dir — depends on
+    that. The first commit creates it."""
+    if not create and not os.path.exists(_ledger_db_path()) \
+            and not os.path.exists(SEND_LEDGER_FILE):
+        return None
+    try:
+        conn = _db_handle(_ledger_db_path(), _LEDGER_SCHEMA, "FULL")
+        if os.path.exists(SEND_LEDGER_FILE):
+            _ledger_import_legacy(conn)
+        return conn
+    except (LedgerCorrupt, TimeoutError):
+        raise
+    except _sqlite().Error as e:
+        _ledger_db_error(e, load=True)
+    except (OSError, ValueError) as e:
+        raise LedgerCorrupt(f"send ledger unreadable: {e}") from e
+
+
+def _ledger_import_legacy(conn):
+    """Fold a pre-SQLite send_ledger.json into the database. Idempotent
+    and crash-safe: every row lands in ONE transaction first, then the
+    file is renamed to send_ledger.json.migrated; a crash in between
+    just re-runs the import, and where a key exists on both sides the
+    entry with the later `at` wins, so a re-import (a backup copied
+    back, a rollback to the old release followed by a roll-forward)
+    can only ADD history, never replace newer state with older. A
+    damaged legacy file raises LedgerCorrupt and is left exactly where
+    it is — the fail-closed rule is unchanged."""
+    with _send_ledger_lock():
+        try:
+            with open(SEND_LEDGER_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return  # another process finished the import first
+        except (OSError, ValueError) as e:
+            raise LedgerCorrupt(f"send ledger unreadable: {e}")
+        if not isinstance(data, dict):
+            raise LedgerCorrupt("send ledger is not an object")
+        try:
+            with _db_write_txn(conn):
+                empty = conn.execute(
+                    "SELECT 1 FROM ledger LIMIT 1").fetchone() is None
+                for key, ent in data.items():
+                    key = _kenc(key)
+                    if not empty:
+                        row = conn.execute(
+                            "SELECT ent FROM ledger WHERE key = ?",
+                            (key,)).fetchone()
+                        if row is not None:
+                            try:
+                                current = json.loads(row[0])
+                            except ValueError:
+                                current = None
+                            if _ledger_at(ent) <= _ledger_at(current):
+                                continue
+                    exp, pin = _ledger_exp_pin(ent)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO ledger (key, ent, exp, pin)"
+                        " VALUES (?, ?, ?, ?)",
+                        (key, json.dumps(ent), exp, pin))
+        except _sqlite().Error as e:
+            _ledger_db_error(e)
+        try:
+            os.replace(SEND_LEDGER_FILE, SEND_LEDGER_FILE + ".migrated")
+        except OSError:
+            pass
+
+
+def _ledger_replace_all(book):
+    """Replace the whole ledger with `book` (a plain dict): the old
+    whole-file semantics, kept for callers that hand over a complete
+    dict. O(entries) by nature — the send path never takes it."""
+    conn = _ledger_conn()
+    try:
+        rows = [(_kenc(str(k)), json.dumps(v), *_ledger_exp_pin(v))
+                for k, v in book.items()]
+        with _db_write_txn(conn):
+            conn.execute("DELETE FROM ledger")
+            conn.executemany(
+                "INSERT OR REPLACE INTO ledger (key, ent, exp, pin)"
+                " VALUES (?, ?, ?, ?)", rows)
+    except _sqlite().Error as e:
+        _ledger_db_error(e)
+
+
+class _LedgerBook(MutableMapping):
+    """The send ledger as the dict the send logic is written against,
+    backed by SQLite instead of a whole-file JSON snapshot.
+
+    Reads are point lookups. Mutations — book[k] = ent, del book[k],
+    _prune_send_ledger(book, ...) — are staged in memory and become ONE
+    transaction when _write_send_ledger(book) is called: the prune
+    first (a single indexed DELETE), then the staged rows. The
+    callers' load -> mutate -> write shape, and the places they
+    inject failures (_load_send_ledger / _write_send_ledger), are
+    exactly what they were; what disappeared is the O(entries) parse,
+    encode and rewrite behind them.
+
+    Atomicity and ordering are the caller's existing ledger flock plus
+    SQLite's own (BEGIN IMMEDIATE ... COMMIT under WAL with
+    synchronous=FULL: when commit() returns, the transaction is on
+    disk). A failed commit leaves the staged changes in place and the
+    database untouched, so a retry of the same book is safe.
+
+    Staged values are returned by reference, so
+    `book[k] = dict(ent); book[k].update(...)` edits what will be
+    written. A value merely READ from the database is a private copy:
+    mutating it does not persist — assign it back to stage it."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._staged = {}
+        self._seen = {}
+        self._pruned = False
+        self._prune_all = False
+
+    def stage_prune(self, keep_unconfirmed):
+        self._pruned = True
+        if not keep_unconfirmed:
+            self._prune_all = True
+
+    def _fetch(self, key):
+        if self._conn is None:  # no ledger yet: nothing recorded
+            return _GONE
+        try:
+            row = self._conn.execute(
+                "SELECT ent FROM ledger WHERE key = ?",
+                (_kenc(key),)).fetchone()
+            return _GONE if row is None else json.loads(row[0])
+        except ValueError as e:
+            raise LedgerCorrupt(f"send ledger unreadable: {e}") from e
+        except _sqlite().Error as e:
+            _ledger_db_error(e)
+
+    def __getitem__(self, key):
+        v = self._staged.get(key, _UNSET)
+        if v is not _UNSET:
+            if v is _GONE:
+                raise KeyError(key)
+            return v
+        v = self._seen.get(key, _UNSET)
+        if v is _UNSET:
+            v = self._seen[key] = self._fetch(key)
+        if v is _GONE or (self._pruned
+                          and not _ledger_keeps(v, not self._prune_all)):
+            raise KeyError(key)
+        return v
+
+    def __setitem__(self, key, ent):
+        self._staged[key] = ent
+
+    def __delitem__(self, key):
+        self[key]  # KeyError when absent, like a dict
+        self._staged[key] = _GONE
+
+    def _materialize(self):
+        """Every entry as a plain dict, staged changes and a staged
+        prune applied. O(entries): for health/stats/export/tests,
+        never the send path."""
+        rows = {}
+        if self._conn is not None:
+            try:
+                rows = {_kdec(k): json.loads(e) for k, e in
+                        self._conn.execute("SELECT key, ent FROM ledger")}
+            except ValueError as e:
+                raise LedgerCorrupt(f"send ledger unreadable: {e}") from e
+            except _sqlite().Error as e:
+                _ledger_db_error(e)
+        for k, v in self._staged.items():
+            if v is _GONE:
+                rows.pop(k, None)
+            else:
+                rows[k] = v
+        if self._pruned:
+            keep = not self._prune_all
+            rows = {k: v for k, v in rows.items()
+                    if k in self._staged or _ledger_keeps(v, keep)}
+        return rows
+
+    def to_dict(self):
+        return self._materialize()
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __len__(self):
+        if not self._staged and not self._pruned:
+            if self._conn is None:
+                return 0
+            try:
+                return self._conn.execute(
+                    "SELECT COUNT(*) FROM ledger").fetchone()[0]
+            except _sqlite().Error as e:
+                _ledger_db_error(e)
+        return len(self._materialize())
+
+    def commit(self):
+        if not self._staged and not self._pruned:
+            return
+        if self._conn is None:
+            self._conn = _ledger_conn(create=True)
+        now = int(time.time())
+        upserts = []
+        deletes = []
+        for key, ent in self._staged.items():
+            if ent is _GONE:
+                deletes.append((_kenc(key),))
+            else:
+                upserts.append((_kenc(key), json.dumps(ent),
+                                *_ledger_exp_pin(ent)))
+        try:
+            with _db_write_txn(self._conn) as conn:
+                if self._pruned:
+                    conn.execute(
+                        "DELETE FROM ledger WHERE exp <= ?"
+                        + ("" if self._prune_all else " AND pin = 0"),
+                        (now,))
+                if deletes:
+                    conn.executemany(
+                        "DELETE FROM ledger WHERE key = ?", deletes)
+                if upserts:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO ledger (key, ent, exp, pin)"
+                        " VALUES (?, ?, ?, ?)", upserts)
+        except _sqlite().Error as e:
+            _ledger_db_error(e)
+        self._staged.clear()
+        self._seen.clear()
+        self._pruned = self._prune_all = False
 
 
 class SendKeyBindingMismatch(Exception):
@@ -4216,9 +5755,8 @@ def _note_ledger_corrupt():
     hook/keeper alert chain has a file to watch. Best-effort."""
     try:
         _atomic_write(LEDGER_CORRUPT_STATE_FILE,
-                      lambda f: json.dump(
-                          {"since": int(time.time()),
-                           "file": SEND_LEDGER_FILE}, f))
+                      _json_writer({"since": int(time.time()),
+                                    "file": _ledger_damaged_path()}))
     except Exception:
         pass
 
@@ -4333,13 +5871,22 @@ def _keyed_send_locked(func):
     not something this decorator can see.
     (Only the acquire step is converted; exceptions from the send
     itself are the function's own to report.)"""
+    # Where `key` sits in the signature, resolved once at decoration
+    # time from the code object. (inspect.signature did the same per
+    # call, but importing `inspect` costs ~4 ms of every CLI start —
+    # 5% of a whole `send` — for one dictionary lookup.)
+    _code = func.__code__
+    _key_pos = (_code.co_varnames[:_code.co_argcount].index("key")
+                if "key" in _code.co_varnames[:_code.co_argcount] else None)
+
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        try:
-            bound = inspect.signature(func).bind_partial(*args, **kwargs)
-            key = bound.arguments.get("key")
-        except Exception:
-            key = kwargs.get("key")
+        if "key" in kwargs:
+            key = kwargs["key"]
+        elif _key_pos is not None and _key_pos < len(args):
+            key = args[_key_pos]
+        else:
+            key = None
         if not key:
             return func(*args, **kwargs)
         direction = {"cmd_send": "send", "cmd_proactive": "proactive",
@@ -4595,7 +6142,31 @@ def _validate_send_text(text):
         return "SEND_TEXT_EMPTY"
     if text.strip().startswith("--"):
         return "SEND_TEXT_LOOKS_LIKE_FLAG"
+    if _SURROGATES_RE.search(text):
+        # A byte that is not UTF-8 (argv and stdin carry such bytes as
+        # lone surrogates). It cannot be sent — the UTF-8 encode that
+        # hashes and posts the text raises — so refuse it here, cleanly,
+        # before the ledger and the network are touched.
+        return "SEND_TEXT_INVALID"
     return None
+
+
+# What each refusal code says to the operator (the default reads as the
+# original two codes always did).
+_SEND_TEXT_WHY = {"SEND_TEXT_INVALID": "text that is not valid UTF-8"}
+
+
+def _read_stdin_text():
+    """stdin as text that never raises on a byte its encoding rejects:
+    such bytes arrive as lone surrogates ("surrogateescape", the same
+    convention argv already uses). send/proactive then refuse the text
+    cleanly (SEND_TEXT_INVALID) and append-chatlog writes the bytes back
+    unchanged, where a plain read raised UnicodeDecodeError."""
+    try:
+        sys.stdin.reconfigure(errors="surrogateescape")
+    except (AttributeError, ValueError, OSError):
+        pass
+    return sys.stdin.read()
 
 
 @_keyed_send_locked
@@ -4614,12 +6185,13 @@ def cmd_proactive(to_user_id, text, key=None):
         print("NO_TOKEN")
         return 1
     if text == "-":
-        text = sys.stdin.read()
+        text = _read_stdin_text()
     _text_err = _validate_send_text(text)
     if _text_err:
         # 拒绝在任何 API 调用之前：不落账本意图、不发消息，只记审计。
         _audit_send("proactive", to_user_id, None, "refused", error=_text_err)
-        print(f"{_text_err}: refusing to send empty or flag-like text")
+        print(f"{_text_err}: refusing to send "
+              f"{_SEND_TEXT_WHY.get(_text_err, 'empty or flag-like text')}")
         return 1
     if key:
         try:
@@ -4659,7 +6231,7 @@ def cmd_proactive(to_user_id, text, key=None):
         print("NO_CONTEXT_TOKEN")
         return 1
     try:
-        t0 = time.time()
+        t0 = time.monotonic()
         data = _send_with_network_retry(
             lambda: _send_raw(to_user_id, ctx, text, token,
                               client_id=client_id),
@@ -4672,7 +6244,7 @@ def cmd_proactive(to_user_id, text, key=None):
     _audit_send("proactive", to_user_id, client_id,
                 "token_expired" if outcome == "token_expired"
                 else ("app_error" if retry or outcome != "ok" else "ok"),
-                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+                elapsed_ms=int((time.monotonic() - t0) * 1000), attempt=1)
     if outcome == "token_expired":
         return _report_token_status()
     if retry:
@@ -4682,7 +6254,7 @@ def cmd_proactive(to_user_id, text, key=None):
         # delivered below instead of being retried blindly.
         print(f"RETRY_WITHOUT_TOKEN:{str(data.get('errmsg', '') if isinstance(data, dict) else '')[:80]}", flush=True)
         try:
-            t0 = time.time()
+            t0 = time.monotonic()
             data = _send_raw(to_user_id, None, text, token, client_id=client_id)
         except Exception as e:
             _audit_send("proactive", to_user_id, client_id, "exception",
@@ -4691,7 +6263,7 @@ def cmd_proactive(to_user_id, text, key=None):
             return 1
         outcome2 = _classify_send_response(data, require_message_id=True)
         _audit_send("proactive", to_user_id, client_id, outcome2,
-                    elapsed_ms=int((time.time() - t0) * 1000), attempt=2)
+                    elapsed_ms=int((time.monotonic() - t0) * 1000), attempt=2)
         if outcome2 == "token_expired":
             return _report_token_status()
         if outcome2 != "ok":
@@ -4749,12 +6321,13 @@ def cmd_send(to_user_id, context_token, text, key=None):
         print("NO_TOKEN")
         return 1
     if text == "-":
-        text = sys.stdin.read()
+        text = _read_stdin_text()
     _text_err = _validate_send_text(text)
     if _text_err:
         # 拒绝在任何 API 调用之前：不落账本意图、不发消息，只记审计。
         _audit_send("send", to_user_id, None, "refused", error=_text_err)
-        print(f"{_text_err}: refusing to send empty or flag-like text")
+        print(f"{_text_err}: refusing to send "
+              f"{_SEND_TEXT_WHY.get(_text_err, 'empty or flag-like text')}")
         return 1
     if key:
         try:
@@ -4804,7 +6377,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
         # context_token; a null key used to be sent unconditionally.
         body["msg"]["context_token"] = context_token
     try:
-        t0 = time.time()
+        t0 = time.monotonic()
         data = _send_with_network_retry(
             lambda: api("POST", "ilink/bot/sendmessage", body,
                         token=token, timeout=40),
@@ -4816,7 +6389,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
     # Audit records the outcome verbatim (round 4, L-06): token_expired
     # is its own result, not lumped in with app_error.
     _audit_send("send", to_user_id, client_id, outcome,
-                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+                elapsed_ms=int((time.monotonic() - t0) * 1000), attempt=1)
     if outcome == "token_expired":
         return _report_token_status()
     if outcome != "ok":
@@ -4974,6 +6547,14 @@ def cmd_warm_typing():
 # hook's ilink-heartbeat either; it writes its own heartbeat (mtime)
 # and a status JSON the hook reads to decide whether to skip polling.
 _daemon_stop_requested = False
+_daemon_interruptible = False  # True only while _poll_round waits on the server
+
+
+class _DaemonPollInterrupted(BaseException):
+    """The stop signal arrived while the daemon was parked in the long
+    poll. A BaseException on purpose: nothing on the way up — the HTTP
+    layer's retry-once, the round's poll_error handler — may swallow it
+    or turn it into a second 35 s wait. The daemon loop catches it."""
 
 
 def _daemon_request_stop(signum, frame):
@@ -4981,9 +6562,18 @@ def _daemon_request_stop(signum, frame):
     current round (a half-landed batch is still landed + committed) and
     exits. systemd sends SIGTERM first, so a stop never loses a batch
     that was already fetched — at worst it is re-fetched next start,
-    and the send ledger (keyed by message_id) dedupes the reply."""
-    global _daemon_stop_requested
+    and the send ledger (keyed by message_id) dedupes the reply.
+
+    The one wait that cannot poll the flag is the long poll itself
+    (the server holds the request ~35 s). While — and only while — the
+    daemon is blocked in it, nothing has been fetched yet and nothing
+    is half-written, so the wait is abandoned on the spot instead of
+    keeping a `systemctl restart` hostage for up to 40 s."""
+    global _daemon_stop_requested, _daemon_interruptible
     _daemon_stop_requested = True
+    if _daemon_interruptible:
+        _daemon_interruptible = False  # one-shot: never raise twice
+        raise _DaemonPollInterrupted()
 
 
 def _daemon_state_dir(state_dir=None):
@@ -5141,10 +6731,16 @@ def _daemon_write_status(state_dir, poll, msgs=0, error=""):
     failure is logged and counted (fix4 M-17)."""
     global _DAEMON_STATUS_FAILURES
     try:
+        # durable=False: this file is a heartbeat-style status rewritten
+        # every round. A power loss that costs the last write simply
+        # reads as "daemon starting" to the hook (documented above) and
+        # the next round rewrites it, so two fsyncs per round buy
+        # nothing here.
         _atomic_write(os.path.join(state_dir, DAEMON_STATUS_NAME),
-                      lambda f: json.dump(
-                          {"ts": int(time.time()), "poll": poll,
-                           "msgs": int(msgs), "error": str(error)[:200]}, f))
+                      _json_writer({"ts": int(time.time()), "poll": poll,
+                                    "msgs": int(msgs),
+                                    "error": str(error)[:200]}),
+                      durable=False)
     except Exception as e:
         _DAEMON_STATUS_FAILURES += 1
         _daemon_log(state_dir,
@@ -5158,26 +6754,10 @@ def _daemon_log(state_dir, line):
     trim write-back goes through _atomic_write instead of a bare
     tmp+replace, so concurrent writers cannot tear it (fix4 M-28)."""
     try:
-        path = os.path.join(state_dir, DAEMON_LOG_NAME)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            with os.fdopen(fd, "a") as f:
-                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}\n")
-        except OSError:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        with open(path) as f:
-            lines = f.readlines()
-        if len(lines) > DAEMON_LOG_MAX_LINES:
-            _atomic_write(path,
-                          lambda f: f.writelines(lines[-DAEMON_LOG_MAX_LINES:]))
+        _append_capped_log(
+            os.path.join(state_dir, DAEMON_LOG_NAME),
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}\n",
+            DAEMON_LOG_MAX_LINES)
     except OSError:
         pass
 
@@ -5192,7 +6772,7 @@ def _daemon_queue_count(state_dir):
     try:
         if not os.path.exists(path) or os.path.getsize(path) == 0:
             return 0
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict) or not isinstance(data.get("msgs"), list):
             raise ValueError("not an object with a .msgs array")
@@ -5256,7 +6836,7 @@ def _daemon_commit(state_dir, commit_block):
         return True
     staging = os.path.join(state_dir, DAEMON_COMMIT_PENDING_NAME)
     try:
-        _atomic_write(staging, lambda f: json.dump(commit_block, f))
+        _atomic_write(staging, _json_writer(commit_block))
     except OSError as e:
         _daemon_log(state_dir, f"COMMIT_FAILED: cannot stage commit payload: {e}")
         return False
@@ -5290,7 +6870,7 @@ def _daemon_flush_commit_pending(state_dir):
     if not os.path.exists(staging):
         return True
     try:
-        with open(staging) as f:
+        with open(staging, encoding="utf-8") as f:
             payload = json.load(f)
         if not isinstance(payload, dict):
             raise ValueError("not an object")
@@ -5319,19 +6899,74 @@ def _daemon_flush_commit_pending(state_dir):
 def _daemon_load_owner_id():
     """Primary owner id (owner.json's owner_id); "" when unbound."""
     try:
-        with open(_owner_path()) as f:
+        with open(_owner_path(), encoding="utf-8") as f:
             return json.load(f).get("owner_id") or ""
     except Exception:
         return ""
 
 
-def _daemon_land_batch(state_dir, payload):
+class _TypingPump:
+    """Runs the 'typing...' indicator off the daemon's critical path.
+
+    The indicator is decorative, but it used to be a synchronous
+    getconfig + sendtyping round trip sitting between landing a batch and
+    committing its cursor: every message paid up to two network round
+    trips (and, with a slow endpoint, tens of seconds) before the cursor
+    moved. The pump issues it from one background thread while the main
+    loop commits.
+
+    Single slot, latest wins: while a call is in flight a newer request
+    only replaces the waiting one, so a burst of batches costs at most
+    one extra call, never a pile of threads. Nothing here can affect the
+    reply flow: every exception is swallowed, exactly as the inline call
+    ignored the result. drain() lets a stopping daemon finish (or give up
+    on) an in-flight call without hanging the shutdown."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread = None
+        self._wanted = None  # latest sender not yet served
+
+    def start(self, sender):
+        with self._lock:
+            self._wanted = sender
+            if self._thread is not None:
+                return  # the running worker serves it before exiting
+            self._thread = threading.Thread(
+                target=self._loop, name="ilink-typing", daemon=True)
+            self._thread.start()
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                sender, self._wanted = self._wanted, None
+                if sender is None:
+                    self._thread = None  # decided under the lock: a
+                    return               # racing start() spawns anew
+            try:
+                _do_typing(sender, "start")  # resolved at call time
+            except Exception:  # noqa: BLE001 - decorative by design
+                pass
+
+    def drain(self, timeout):
+        """Wait up to `timeout` seconds for in-flight work to finish."""
+        with self._lock:
+            t = self._thread
+        if t is not None:
+            t.join(timeout)
+
+
+def _daemon_land_batch(state_dir, payload, start_typing=None):
     """Land one poll batch to ilink-pending.json (atomic replace) and
     light typing for the owner sender — the same two steps the hook
     does on arrival. The cursor is committed by the caller afterwards
     (_daemon_commit); a crash between landing and committing re-fetches
     the batch next round, and the send ledger (keyed by message_id)
     dedupes the reply, exactly like the hook's crash window.
+
+    `start_typing(sender)` hands the indicator to a background runner
+    (the daemon loop passes _TypingPump.start so the commit does not wait
+    for the network); without it the call is made inline, as before.
 
     Fix4 H-08: before landing, re-check pending — the hook may have
     recycled a stale processing batch into pending while this round
@@ -5350,12 +6985,15 @@ def _daemon_land_batch(state_dir, payload):
     # typing round trip below (getconfig + sendtyping can take 60s+),
     # so a slow typing cannot push the heartbeat past the hook's
     # 60s stale threshold and trip a spurious daemon_stale alert.
-    _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False))
+    _atomic_write(pending, _json_writer({"msgs": msgs}, ensure_ascii=False))
     _daemon_log(state_dir, f"received {len(msgs)} message(s)")
     owner = _daemon_load_owner_id()
     sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
     if owner and sender and str(sender) == str(owner):
-        _do_typing(str(sender), "start")  # best-effort; ignore the result
+        if start_typing is not None:
+            start_typing(str(sender))
+        else:
+            _do_typing(str(sender), "start")  # best-effort; ignore the result
     return True
 
 
@@ -5403,14 +7041,78 @@ def _daemon_fetch_media(state_dir):
                 return
 
 
+def _daemon_warm_stores(state_dir):
+    """Pay the one-time store costs at startup instead of on the first
+    message: importing sqlite3, opening the quote-cache database, and —
+    right after an upgrade — folding a legacy quote_cache.json into it
+    (tens of milliseconds for a full 10 000-entry cache). Whatever the
+    first inbound message would otherwise wait for is done before the
+    daemon ever polls. Never raises: the cache is best effort (an
+    unusable one reads as empty and is repaired on first write), and a
+    failure here must not stop the daemon from receiving."""
+    try:
+        _quote_conn()
+    except Exception as e:
+        _daemon_log(state_dir, f"QUOTE_CACHE_WARM_FAILED:{e}"[:200])
+
+
+def _daemon_sweep_orphans(state_dir):
+    """Start-up housekeeping: remove the temp files that crashes of
+    earlier runs left behind (see _sweep_orphan_tmp). Best effort, never
+    raises: it must not be able to stop the daemon from receiving."""
+    try:
+        n = _sweep_orphan_tmp(BRIDGE, state_dir, MEDIA_DIR)
+        if n:
+            _daemon_log(state_dir, f"SWEPT_TMP: removed {n} orphaned temp "
+                                   f"file(s) left behind by a crash")
+    except Exception as e:  # noqa: BLE001
+        _daemon_log(state_dir, f"SWEEP_TMP_FAILED:{e}"[:200])
+
+
 def _daemon_sleep(seconds):
     """Interruptible sleep: returns True when the full interval
-    elapsed, False when a stop was requested mid-sleep."""
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    elapsed, False when a stop was requested mid-sleep.
+
+    The interval is a duration, so it runs on the monotonic clock: a
+    wall-clock step (NTP correction, VM resume, manual change) must not
+    stretch a 2 s pause into an hour of silence — no polling, a stale
+    heartbeat — nor cut a backoff short."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         if _daemon_stop_requested:
             return False
-        time.sleep(min(0.2, max(0.0, deadline - time.time())))
+        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+    return not _daemon_stop_requested
+
+
+DAEMON_CLAIM_CHECK_SECS = 0.05  # how often a waiting daemon looks for the claim
+
+
+def _daemon_wait_for_claim(state_dir, seconds):
+    """Wait, at most `seconds`, for the worker to claim the batch sitting
+    in ilink-pending.json — and return the moment it does.
+
+    The daemon never polls over an unclaimed batch. It used to sleep out
+    the whole interval blind (2 s), so a second message that arrived
+    while the first was still unclaimed was fetched up to 2 s after the
+    worker took the first one — long enough for a worker composing a
+    short reply to miss it and answer the burst in two bubbles. Now the
+    pending file is stat()ed every 50 ms (a few microseconds each), and
+    the wait ends when it is gone or empty, on a stop request, or after
+    `seconds` (the bound keeps the heartbeat/status cadence unchanged).
+    Returns False when a stop was requested."""
+    pending = os.path.join(state_dir, "ilink-pending.json")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if _daemon_stop_requested:
+            return False
+        try:
+            if os.stat(pending).st_size == 0:
+                break  # truncated: claimed (the hook empties it)
+        except OSError:
+            break  # gone: claimed
+        time.sleep(min(DAEMON_CLAIM_CHECK_SECS,
+                       max(0.0, deadline - time.monotonic())))
     return not _daemon_stop_requested
 
 
@@ -5437,7 +7139,9 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
     the pending file and wakes. Token expiry / poll failures are
     reported in the status file for the hook's alert sync; the daemon
     itself only logs and backs off. SIGTERM/SIGINT stop gracefully
-    after the current round. --once runs a single round (smoke tests).
+    after the current round — except that a wait inside the long poll
+    is abandoned at once (nothing was fetched yet). --once runs a
+    single round (smoke tests).
     Exit 0 on a clean stop, 2 when another driver holds the lock,
     1 on a fatal startup error."""
     global _daemon_stop_requested
@@ -5486,8 +7190,11 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
     _daemon_log(state_dir, "DAEMON_START")
     _daemon_touch_heartbeat(state_dir)
     _daemon_write_status(state_dir, "starting")
+    _daemon_warm_stores(state_dir)
+    _daemon_sweep_orphans(state_dir)
     print("DAEMON_START: hybrid poll daemon running", flush=True)
     backoff = 1
+    typing_pump = _TypingPump()
     try:
         while True:
             if _daemon_stop_requested:
@@ -5512,7 +7219,7 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                 _daemon_fetch_media(state_dir)
                 if once:
                     break
-                _daemon_sleep(DAEMON_PENDING_WAIT_SECS)
+                _daemon_wait_for_claim(state_dir, DAEMON_PENDING_WAIT_SECS)
                 continue
             if not _daemon_flush_commit_pending(state_dir):
                 _daemon_write_commit_error(state_dir)
@@ -5526,6 +7233,10 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
             # loop, never kill the daemon process.
             try:
                 status, payload = _poll_round()
+            except _DaemonPollInterrupted:
+                # Stop requested while parked in the long poll: nothing
+                # was fetched (the cursor never moved), nothing to undo.
+                break
             except Exception as e:
                 err = f"{type(e).__name__}: {e}"
                 _daemon_write_status(state_dir, "poll_error", error=err)
@@ -5544,14 +7255,15 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                     # NOT queued and the cursor must NOT advance — the
                     # next round re-fetches it. Never commit over a
                     # batch that was never landed.
-                    landed = _daemon_land_batch(state_dir, payload)
+                    landed = _daemon_land_batch(state_dir, payload,
+                                                start_typing=typing_pump.start)
                 if not landed:
                     _daemon_write_status(
                         state_dir, "waiting",
                         msgs=_daemon_queue_count(state_dir))
                     if once:
                         break
-                    _daemon_sleep(DAEMON_PENDING_WAIT_SECS)
+                    _daemon_wait_for_claim(state_dir, DAEMON_PENDING_WAIT_SECS)
                     continue
                 committed = _daemon_commit(state_dir, payload["commit"])
                 if msgs:
@@ -5613,6 +7325,10 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
             if once:
                 break
     finally:
+        # Let an in-flight typing call finish (bounded): --once runs and
+        # a graceful stop should not abandon it mid-request, but a
+        # stalled endpoint must never hold the shutdown hostage.
+        typing_pump.drain(DAEMON_TYPING_DRAIN_SECS)
         _daemon_log(state_dir, "DAEMON_STOP")
         _daemon_write_status(state_dir, "stopped")
         try:
@@ -5633,13 +7349,72 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
     return 0
 
 
-def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
+def _aes_ecb_encrypt_buf(data, key):
+    """AES-128-ECB with PKCS7 padding, returned as ONE bytearray.
+
+    The one-shot form (padder.update()+finalize() builds a padded copy,
+    then encryptor.update()+finalize() builds another) holds the input
+    plus two full-size copies. Here whole blocks are encrypted straight
+    out of the caller's buffer (a memoryview, no copy) into a single
+    output buffer, and only the last, padded block is assembled by hand:
+    PKCS7 always appends 1..16 bytes of value len(pad), so the output is
+    (n // 16 + 1) * 16 bytes. The length check below turns any library
+    that buffered something unexpectedly into a loud error instead of a
+    silently short ciphertext being uploaded."""
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    from cryptography.hazmat.primitives.padding import PKCS7
-    padder = PKCS7(128).padder()
-    padded = padder.update(data) + padder.finalize()
+    n = len(data)
+    pad = 16 - n % 16
+    total = n + pad
+    out = bytearray(total + 15)  # update_into wants len(data) + block - 1
     enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-    return enc.update(padded) + enc.finalize()
+    view = memoryview(data)
+    full = n - n % 16
+    done = enc.update_into(view[:full], out) if full else 0
+    done += enc.update_into(bytes(view[full:]) + bytes((pad,)) * pad,
+                            memoryview(out)[done:])
+    enc.finalize()
+    if done != total:
+        raise RuntimeError(f"AES-ECB produced {done} bytes, expected {total}")
+    del out[total:]
+    return out
+
+
+def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
+    return bytes(_aes_ecb_encrypt_buf(data, key))
+
+
+# Below this size a helper thread costs more than the work it overlaps.
+_PARALLEL_HASH_MIN_BYTES = 1 << 20
+
+
+def _encrypt_and_md5(data, key):
+    """(ciphertext buffer, md5 hexdigest of the plaintext) for an upload.
+
+    The protocol needs both before the CDN POST (rawfilemd5 goes into
+    getuploadurl). md5 (~40 ms per 32 MiB) and AES-NI encryption (~20 ms)
+    are independent and both release the GIL for the heavy part, so for
+    large payloads md5 runs in a second thread while this one encrypts:
+    the pair costs max(), not the sum."""
+    import hashlib
+    if len(data) < _PARALLEL_HASH_MIN_BYTES:
+        return _aes_ecb_encrypt_buf(data, key), hashlib.md5(data).hexdigest()
+    box = {}
+
+    def _hash():
+        try:
+            box["md5"] = hashlib.md5(data).hexdigest()
+        except BaseException as e:  # noqa: BLE001 - re-raised below
+            box["error"] = e
+
+    worker = threading.Thread(target=_hash, name="ilink-md5", daemon=True)
+    worker.start()
+    try:
+        ciphertext = _aes_ecb_encrypt_buf(data, key)
+    finally:
+        worker.join()  # never leave a thread hashing a buffer we free
+    if "error" in box:
+        raise box["error"]
+    return ciphertext, box["md5"]
 
 
 def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
@@ -5703,12 +7478,11 @@ def _upload_media(to_user_id, data, media_type, token):
     协议要点（实测）：getuploadurl 的 aeskey 传 hex 字符串；消息里
     CDNMedia.aes_key 用 base64(hex 字符串)；CDN 上传响应头 x-encrypted-param
     即下载参数。"""
-    import hashlib
     from urllib.parse import quote
     key = os.urandom(16)
     aeskey_hex = key.hex()
     filekey = secrets.token_hex(16)
-    ciphertext = _aes_ecb_encrypt(data, key)
+    ciphertext, rawfilemd5 = _encrypt_and_md5(data, key)
     # 注意：getuploadurl 的 media_type 是另一套枚举（1=IMG, 2=VID, 3=FILE, 4=VOICE），
     # 与消息 item 类型（2=IMAGE, 4=FILE）不同，必须映射。
     upload_type = {2: 1, 3: 4, 4: 3, 5: 2}[media_type]
@@ -5717,7 +7491,7 @@ def _upload_media(to_user_id, data, media_type, token):
         "media_type": upload_type,
         "to_user_id": to_user_id,
         "rawsize": len(data),
-        "rawfilemd5": hashlib.md5(data).hexdigest(),
+        "rawfilemd5": rawfilemd5,
         "filesize": len(ciphertext),
         "aeskey": aeskey_hex,
         "no_need_thumb": True,
@@ -5884,7 +7658,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
         print(f"SEND_ERROR:{e}")
         return 1
     try:
-        t0 = time.time()
+        t0 = time.monotonic()
         data_resp = _send_with_network_retry(
             lambda: _send_item_raw(to_user_id, context_token, item, token,
                                    client_id=client_id),
@@ -5894,7 +7668,7 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
         return 1
     outcome = _classify_send_response(data_resp, require_message_id=True)
     _audit_send("media", to_user_id, client_id, outcome,
-                elapsed_ms=int((time.time() - t0) * 1000))
+                elapsed_ms=int((time.monotonic() - t0) * 1000))
     if outcome == "token_expired":
         return _report_token_status()
     if outcome != "ok":
@@ -6013,7 +7787,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         print(f"SEND_ERROR:{e}")
         return 1
     try:
-        t0 = time.time()
+        t0 = time.monotonic()
         data_resp = _send_with_network_retry(
             lambda: _send_item_raw(to_user_id, ctx, item, token,
                                    client_id=client_id),
@@ -6027,14 +7801,14 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     _audit_send("media", to_user_id, client_id,
                 "token_expired" if outcome == "token_expired"
                 else ("app_error" if retry or outcome != "ok" else "ok"),
-                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+                elapsed_ms=int((time.monotonic() - t0) * 1000), attempt=1)
     if outcome == "token_expired":
         return _report_token_status()
     if retry:
         # H-07 (via the predicate): a first response carrying a
         # message_id never reaches here — it is treated as delivered.
         try:
-            t0 = time.time()
+            t0 = time.monotonic()
             data_resp = _send_item_raw(to_user_id, None, item, token,
                                        client_id=client_id)
         except Exception as e:
@@ -6044,7 +7818,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
             return 1
         outcome = _classify_send_response(data_resp, require_message_id=True)
         _audit_send("media", to_user_id, client_id, outcome,
-                    elapsed_ms=int((time.time() - t0) * 1000), attempt=2)
+                    elapsed_ms=int((time.monotonic() - t0) * 1000), attempt=2)
         if outcome == "token_expired":
             return _report_token_status()
         if outcome != "ok":
@@ -6106,7 +7880,7 @@ def _queue_count(path):
     length as a message count used to report phantom backlog.
     Shared by health and stats."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         return 0, False
@@ -6132,7 +7906,7 @@ def _shared_context_snapshot_status(state_dir, now):
     plus a warning string (or None). Never raises."""
     path = os.path.join(state_dir, "shared-context.md")
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             # L-16: read the whole file, not just the first 4096
             # bytes — updated_at past the head used to misreport as
             # unreadable. The snapshot is a small summary file, so
@@ -6204,7 +7978,7 @@ def cmd_health(offline=False):
 
     owner = None
     try:
-        with open(os.path.join(BRIDGE, "owner.json")) as f:
+        with open(os.path.join(BRIDGE, "owner.json"), encoding="utf-8") as f:
             owner = json.load(f).get("owner_id")
     except Exception:
         pass
@@ -6293,7 +8067,7 @@ def cmd_health(offline=False):
     except OSError:
         lines.append("daemon heartbeat: no heartbeat file")
     try:
-        with open(os.path.join(state_dir, DAEMON_STATUS_NAME)) as f:
+        with open(os.path.join(state_dir, DAEMON_STATUS_NAME), encoding="utf-8") as f:
             _dst = json.load(f)
         _dst_age = now - int(_dst.get("ts") or now)
         lines.append(f"daemon status: {_dst.get('poll')} "
@@ -6342,7 +8116,7 @@ def cmd_health(offline=False):
         warnings.append(f"owner config unreadable: {e}")
         lines.append("owners: CONFIG ERROR (owner.json unreadable)")
     try:
-        with open(os.path.join(BRIDGE, "unknown_senders.json")) as f:
+        with open(os.path.join(BRIDGE, "unknown_senders.json"), encoding="utf-8") as f:
             unknown = json.load(f)
         if unknown:
             lines.append(f"unknown senders: {len(unknown)} awaiting approval "
@@ -6362,9 +8136,9 @@ def cmd_health(offline=False):
         # bit is cleared above as soon as the ledger loads cleanly.
         _note_ledger_corrupt()
         warnings.append(
-            "send ledger is corrupt (unparseable or not an object): "
-            f"{SEND_LEDGER_FILE} — keyed sends abort until it is "
-            "inspected or moved away")
+            "send ledger is corrupt (unreadable database or unparseable "
+            f"legacy file): {_ledger_damaged_path()} — keyed sends abort "
+            "until it is inspected or moved away")
     else:
         # M-08: the ledger and the audit live in the same data dir,
         # but only the ledger is rebuilt empty on loss. A missing
@@ -6374,7 +8148,7 @@ def cmd_health(offline=False):
         # must live where a VM replacement cannot wipe it (see
         # AGENTS.md §0); health flags the symptom when it happens.
         try:
-            _audit_gone = (not os.path.exists(SEND_LEDGER_FILE)
+            _audit_gone = (not _ledger_exists()
                            and os.path.exists(SEND_AUDIT_FILE)
                            and os.path.getsize(SEND_AUDIT_FILE) > 0)
         except OSError:
@@ -6460,7 +8234,7 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
     target = to_user_id
     if not target:
         try:
-            with open(os.path.join(BRIDGE, "owner.json")) as f:
+            with open(os.path.join(BRIDGE, "owner.json"), encoding="utf-8") as f:
                 target = json.load(f).get("owner_id")
         except Exception:
             target = None
@@ -6525,7 +8299,7 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
     if not (os.path.isdir(MEDIA_DIR) and os.access(MEDIA_DIR, os.W_OK)):
         recv_problems.append("media dir not writable")
     try:
-        with open(SESSION_FILE) as f:
+        with open(SESSION_FILE, encoding="utf-8") as f:
             sdata = json.load(f)
         if not isinstance(sdata, dict):
             recv_problems.append("session is not an object")
@@ -6648,15 +8422,14 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
         age = None
     state_path = os.path.join(state_dir, "ilink-watchdog-state.json")
     try:
-        with open(state_path) as f:
+        with open(state_path, encoding="utf-8") as f:
             alerted = bool(json.load(f).get("alerted"))
     except Exception:
         alerted = False
 
     def _set_alerted(value):
         try:
-            _atomic_write(state_path,
-                          lambda f: json.dump({"alerted": value}, f),
+            _atomic_write(state_path, _json_writer({"alerted": value}),
                           mode=None)
         except Exception:
             pass
@@ -6681,7 +8454,7 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
     # WATCHDOG_DAEMON_STALE_SECS, report it. A "stopped" status (clean
     # systemctl stop) or no daemon ever having run is not an alert.
     try:
-        with open(os.path.join(state_dir, DAEMON_STATUS_NAME)) as f:
+        with open(os.path.join(state_dir, DAEMON_STATUS_NAME), encoding="utf-8") as f:
             _daemon_poll = json.load(f).get("poll")
     except Exception:
         _daemon_poll = None
@@ -6748,7 +8521,7 @@ def cmd_append_chatlog(text=None):
     CHATLOG_MAX_LINES, so a missed monthly rotate cannot grow the
     file without bound (L-22)."""
     if text is None:
-        text = sys.stdin.read()
+        text = _read_stdin_text()
     lines = [ln if ln.endswith("\n") else ln + "\n"
              for ln in text.splitlines()]
     if not lines:
@@ -6763,7 +8536,16 @@ def cmd_append_chatlog(text=None):
                 # open(path, "a") would create it 0644.
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
                 os.close(fd)
-            with open(path, "a") as f:
+            # UTF-8 and "\n" kept as "\n" on every platform, like
+            # _atomic_write: the trim/rotate rewrites would otherwise
+            # mix the locale's codec and line endings into one file.
+            # surrogateescape everywhere the chatlog is read or written:
+            # a byte that is not UTF-8 (a hand edit, a worker piping
+            # another encoding) is carried through verbatim — appended,
+            # trimmed and rotated — instead of raising UnicodeDecodeError
+            # out of a command whose job is to keep the log.
+            with open(path, "a", encoding="utf-8", errors=_CHATLOG_ERRORS,
+                      newline="") as f:
                 f.writelines(lines)
             _trim_chatlog(path)
     except OSError as e:
@@ -6773,6 +8555,17 @@ def cmd_append_chatlog(text=None):
     return 0
 
 
+_CHATLOG_ERRORS = "surrogateescape"
+
+
+def _read_chatlog_lines(path):
+    """The lines of a chatlog/archive file; bytes that are not UTF-8
+    survive as surrogate escapes and are written back as the same
+    bytes (see _CHATLOG_ERRORS)."""
+    with open(path, encoding="utf-8", errors=_CHATLOG_ERRORS) as f:
+        return f.readlines()
+
+
 def _trim_chatlog(path):
     """Drop the oldest lines past CHATLOG_MAX_LINES, keeping the
     newest (L-22). Called with the chatlog lock held. Best-effort:
@@ -6780,15 +8573,15 @@ def _trim_chatlog(path):
     APPEND_FAILED — the next append retries, and rotation still
     archives past months."""
     try:
-        with open(path) as f:
-            all_lines = f.readlines()
+        all_lines = _read_chatlog_lines(path)
     except OSError:
         return
     if len(all_lines) <= CHATLOG_MAX_LINES:
         return
     try:
         keep = all_lines[-CHATLOG_MAX_LINES:]
-        _atomic_write(path, lambda f: f.writelines(keep))
+        _atomic_write(path, lambda f: f.writelines(keep),
+                      errors=_CHATLOG_ERRORS)
     except OSError as e:
         print(f"WARNING: chatlog trim failed: {type(e).__name__}: {e}",
               file=sys.stderr, flush=True)
@@ -6820,8 +8613,7 @@ def _rotate_chatlog_inner():
     (see cmd_rotate_chatlog)."""
     path = os.path.join(BRIDGE, "chatlog.md")
     try:
-        with open(path) as f:
-            lines = f.readlines()
+        lines = _read_chatlog_lines(path)
     except FileNotFoundError:
         print("ROTATE_NOTHING:no chatlog")
         return 0
@@ -6842,8 +8634,7 @@ def _rotate_chatlog_inner():
         for month, mls in sorted(archived.items()):
             archive = os.path.join(BRIDGE, f"chatlog-{month}.md")
             try:
-                with open(archive) as f:
-                    existing = f.readlines()
+                existing = _read_chatlog_lines(archive)
             except FileNotFoundError:
                 existing = []
             have = Counter(existing)
@@ -6864,8 +8655,10 @@ def _rotate_chatlog_inner():
                 # already-archived lines.
                 content = existing + new
                 _atomic_write(archive,
-                              lambda f, c=content: f.writelines(c))
-        _atomic_write(path, lambda f: f.writelines(keep))
+                              lambda f, c=content: f.writelines(c),
+                              errors=_CHATLOG_ERRORS)
+        _atomic_write(path, lambda f: f.writelines(keep),
+                      errors=_CHATLOG_ERRORS)
     except OSError as e:
         print(f"ROTATE_FAILED:{type(e).__name__}")
         return 1
@@ -6882,7 +8675,7 @@ def _load_update_manifest():
     backups) or it is corrupt. A missing manifest is not an error:
     rollback falls back to the legacy newest-backup search."""
     try:
-        with open(UPDATE_MANIFEST_FILE) as f:
+        with open(UPDATE_MANIFEST_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -6946,6 +8739,50 @@ def _newest_backup(target):
     return max(cands, key=lambda p: os.stat(p).st_mtime)
 
 
+def _export_legacy_stores():
+    """Hand the stores back in the shape an older release reads.
+
+    The send ledger and the quote cache live in SQLite; a release from
+    before that reads send_ledger.json / quote_cache.json and would
+    find NO ledger — every old key forgotten, retries free to deliver
+    twice. rollback calls this before it swaps a single file. Returns
+    the report lines (LEDGER_EXPORTED:<n>, QUOTE_CACHE_EXPORTED:<n>).
+
+    Raises LedgerCorrupt (or another error) when the ledger cannot be
+    exported: the rollback must then refuse, exactly as a damaged
+    ledger refuses keyed sends — the operator inspects it with
+    `ilink.py ledger-dump`, decides, and re-runs. The quote cache is
+    best effort (losing it only costs future quote lookups), so its
+    export failure is reported, never fatal.
+
+    The exported files are imported again — merged, the later entry
+    wins, never replacing newer state with older — the next time a
+    release that knows SQLite runs, so a rollback followed by a
+    roll-forward loses nothing."""
+    lines = []
+    if os.path.exists(_ledger_db_path()):
+        data = _load_send_ledger().to_dict()
+        # ASCII-escaped, as the old release wrote it: a key that is not
+        # UTF-8 (a lone surrogate) is spelled \udcXX there and cannot be
+        # written as raw UTF-8.
+        _atomic_write(SEND_LEDGER_FILE, _json_writer(data))
+        lines.append(f"LEDGER_EXPORTED:{len(data)}")
+    if os.path.exists(_quote_db_path()):
+        try:
+            conn = _quote_conn(strict=True)
+            by_id = {m: json.loads(e) for m, e in
+                     conn.execute("SELECT mid, ent FROM by_id")}
+            by_svr = dict(conn.execute("SELECT svr, mid FROM by_svr"))
+            _atomic_write(QUOTE_CACHE_FILE,
+                          _json_writer({"by_id": by_id, "by_svr": by_svr},
+                                       ensure_ascii=False),
+                          durable=False)
+            lines.append(f"QUOTE_CACHE_EXPORTED:{len(by_id)}")
+        except Exception as e:
+            lines.append(f"QUOTE_CACHE_EXPORT_SKIPPED:{type(e).__name__}")
+    return lines
+
+
 def cmd_rollback(hook_dir=None, script_path=None):
     """Restore ilink.py (and, with --hook-dir, the hook scripts) from
     the backup update-to left behind. All-or-nothing: every target
@@ -7005,7 +8842,7 @@ def cmd_rollback(hook_dir=None, script_path=None):
             print(f"ROLLBACK_FAILED:no-backup:{kind}")
             return 1
         try:
-            with open(backup) as f:
+            with open(backup, encoding="utf-8") as f:
                 content = f.read()
         except OSError as e:
             print(f"ROLLBACK_FAILED:read:{kind}:{type(e).__name__}")
@@ -7016,6 +8853,20 @@ def cmd_rollback(hook_dir=None, script_path=None):
             print(f"ROLLBACK_FAILED:verify:{kind}:{err[:200]}")
             return 1
         plan.append((kind, target, backup, content))
+    # The stores go back to the shape the restored release reads
+    # BEFORE any file is swapped: if the ledger cannot be exported the
+    # rollback refuses with nothing changed (see _export_legacy_stores).
+    try:
+        export_lines = _export_legacy_stores()
+    except LedgerCorrupt as e:
+        print(f"ROLLBACK_FAILED:ledger-export:{e}")
+        print("HINT: inspect it with `ilink.py ledger-dump`; only if the "
+              "dedupe history may be dropped, move the ledger database "
+              "away and re-run the rollback")
+        return 1
+    except Exception as e:
+        print(f"ROLLBACK_FAILED:ledger-export:{type(e).__name__}:{e}")
+        return 1
     swapped = []  # (target, pre-rollback backup or None, mode): only
     # files already swapped are restored below, so a failure on the
     # first file leaves nothing to undo and a failure on a later
@@ -7029,7 +8880,7 @@ def cmd_rollback(hook_dir=None, script_path=None):
                 mode = 0o644
             if os.path.exists(target):
                 pre = target + f".bak-pre-rollback-{int(time.time())}"
-                with open(target) as f:
+                with open(target, encoding="utf-8") as f:
                     cur = f.read()
                 # Atomic pre-copy, like update-to's backups: never
                 # truncate an existing .bak-pre-rollback file.
@@ -7092,6 +8943,8 @@ def cmd_rollback(hook_dir=None, script_path=None):
     print(f"ROLLBACK_OK:{os.path.basename(plan[0][2])}")
     for kind, target, backup, content in plan:
         print(f"RESTORED:{kind} from {os.path.basename(backup)}")
+    for line in export_lines:
+        print(line)
     if agents_archived:
         print("CONTRACT:AGENTS.md.new:archived:"
               f"{os.path.basename(agents_archived)}")
@@ -7122,7 +8975,10 @@ def cmd_stats():
     out = ["STATS"]
     user_n = bot_n = 0
     try:
-        with open(os.path.join(BRIDGE, "chatlog.md")) as f:
+        # errors="replace": stats only counts lines, and a stray
+        # non-UTF-8 byte (see _CHATLOG_ERRORS) must not crash it.
+        with open(os.path.join(BRIDGE, "chatlog.md"), encoding="utf-8",
+                  errors="replace") as f:
             for line in f:
                 if line.startswith(f"[{today}"):
                     if "] 用户：" in line:
@@ -7134,7 +8990,8 @@ def cmd_stats():
     out.append(f"chatlog today: {user_n} user / {bot_n} bot lines")
     ok_n = fail_n = 0
     try:
-        with open(SEND_AUDIT_FILE) as f:
+        with open(SEND_AUDIT_FILE, encoding="utf-8",
+                  errors="replace") as f:
             for line in f:
                 try:
                     entry = json.loads(line)
@@ -7198,15 +9055,85 @@ def cmd_stats():
     return 0
 
 
+def cmd_ledger_dump(key=None):
+    """Print the send ledger as JSON in the shape of the old
+    send_ledger.json ({key: entry}). It is how an operator inspects a
+    ledger before recovering it (AGENTS.md) and how the entries can be
+    handed to an older release: `ilink.py ledger-dump > send_ledger.json`.
+    --key prints that one entry and exits 1 with LEDGER_NO_ENTRY when
+    it is absent. A damaged database prints LEDGER_CORRUPT:<reason> on
+    stderr (stdout stays pure JSON) and exits 1; nothing is repaired or
+    moved — that remains the operator's decision, taken after checking
+    send_audit.jsonl. Read-only, takes no lock: SQLite readers see a
+    consistent snapshot even while a send commits."""
+    try:
+        book = _load_send_ledger()
+        if key is not None:
+            ent = book.get(key)
+            if ent is None:
+                print(f"LEDGER_NO_ENTRY:{key}", file=sys.stderr)
+                return 1
+            data = ent
+        else:
+            data = book.to_dict()
+    except LedgerCorrupt as e:
+        print(f"LEDGER_CORRUPT:{e}", file=sys.stderr)
+        return 1
+    except TimeoutError as e:
+        print(f"LEDGER_BUSY:{e}", file=sys.stderr)
+        return 1
+    print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def _sqlite_probe(directory):
+    """(ok, detail): can `directory` host the ledger and quote-cache
+    databases? Opens a throwaway database there, switches it to WAL,
+    commits a row and reads it back. A filesystem without WAL support
+    (no shared memory) still passes — SQLite then keeps its rollback
+    journal, safe but with more fsyncs — and the detail says so."""
+    try:
+        sq = _sqlite()
+    except ImportError:
+        return False, "the sqlite3 module is missing (Python built without it)"
+    path = None
+    conn = None
+    try:
+        fd, path = tempfile.mkstemp(prefix=".preflight-", suffix=".db",
+                                    dir=directory)
+        os.close(fd)
+        conn = sq.connect(path, timeout=5, isolation_level=None)
+        mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.execute("INSERT INTO t VALUES (42)")
+        if conn.execute("SELECT x FROM t").fetchone()[0] != 42:
+            return False, "a committed row did not read back"
+        detail = f"SQLite {sq.sqlite_version}, journal_mode={mode}"
+        if mode.lower() != "wal":
+            detail += " (WAL unavailable here: still safe, more fsyncs)"
+        return True, detail
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if path is not None:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                with contextlib.suppress(OSError):
+                    os.unlink(path + suffix)
+
+
 def cmd_preflight():
     """Pre-login environment check for first-time deployers: Python
     version (>= 3.10), cryptography importable (media decryption
     depends on it — a missing module once broke decryption silently),
-    network reachability to the iLink API host (any HTTP response at
-    all, even an error status, proves network + TLS work), and data /
-    media dir writability. No login needed, no state touched.
-    Prints PREFLIGHT lines + PREFLIGHT_OK / PREFLIGHT_FAILED.
-    Exit 0/1."""
+    sqlite3 usable in the data dir (the send ledger and quote cache
+    are SQLite databases), network reachability to the iLink API host
+    (any HTTP response at all, even an error status, proves network +
+    TLS work), and data / media dir writability. No login needed, no
+    state touched. Prints PREFLIGHT lines + PREFLIGHT_OK /
+    PREFLIGHT_FAILED. Exit 0/1."""
     results = []
 
     def _check(name, ok, detail):
@@ -7223,13 +9150,22 @@ def cmd_preflight():
     except ImportError:
         _check("cryptography", False,
                "not installed (pip install cryptography)")
+    if os.path.isdir(BRIDGE) and os.access(BRIDGE, os.W_OK):
+        ok, detail = _sqlite_probe(BRIDGE)
+        _check("sqlite", ok, detail)
+    else:
+        _check("sqlite", False, f"{BRIDGE} not writable")
+    # With ILINK_BASE_URL set the probe goes to the override — say so, or a
+    # sandbox PASS could be mistaken for proof that production is reachable.
+    via = ("" if BASE_URL == DEFAULT_BASE_URL
+           else f" [ILINK_BASE_URL override: {BASE_URL}]")
     try:
         urllib.request.urlopen(BASE_URL, timeout=8)
-        _check("network", True, "ilinkai reachable")
+        _check("network", True, "ilinkai reachable" + via)
     except urllib.error.HTTPError:
-        _check("network", True, "ilinkai answered (HTTP error status)")
+        _check("network", True, "ilinkai answered (HTTP error status)" + via)
     except Exception as e:
-        _check("network", False, f"unreachable: {type(e).__name__}")
+        _check("network", False, f"unreachable: {type(e).__name__}" + via)
     for name, path in (("data dir", BRIDGE), ("media dir", MEDIA_DIR)):
         if os.path.isdir(path) and os.access(path, os.W_OK):
             _check(name, True, path)
@@ -7362,6 +9298,17 @@ def main(argv):
         return cmd_rollback(hook_dir=hook_dir)
     if cmd == "stats":
         return cmd_stats()
+    if cmd == "ledger-dump":
+        key = None
+        args = argv[2:]
+        for i, a in enumerate(args):
+            if a == "--key":
+                if i + 1 >= len(args):
+                    print("usage: ilink.py ledger-dump [--key <id>] "
+                          "(--key needs a value)", file=sys.stderr)
+                    return 2
+                key = args[i + 1]
+        return cmd_ledger_dump(key=key)
     if cmd == "preflight":
         return cmd_preflight()
     if cmd == "prune-media":
@@ -7518,7 +9465,8 @@ def main(argv):
     # every other usage error.
     print("usage: ilink.py <command> [args]  (commands: qrcode login "
           "bind poll commit fetch-media health smoke-test watchdog "
-          "rotate-chatlog append-chatlog rollback stats preflight "
+          "rotate-chatlog append-chatlog rollback stats ledger-dump "
+          "preflight "
           "prune-media version-check update-to update-offer-check "
           "subscribe unsubscribe send proactive typing warm-typing "
           "daemon send-image send-file send-video send-voice "
@@ -7527,5 +9475,22 @@ def main(argv):
     return 2
 
 
+def _tolerant_stdio():
+    """Make stdout and stderr unable to raise UnicodeEncodeError.
+    Output that cannot be encoded — a lone surrogate from a byte that
+    was not UTF-8 in argv or stdin, or a character a legacy Windows
+    code page lacks — is written as a backslash escape instead of
+    crashing a command that has usually already done its work (a
+    message sent, a ledger row committed) and only fails on the echo.
+    The encoding itself is untouched, so everything that printed
+    before prints byte for byte the same."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 if __name__ == "__main__":
+    _tolerant_stdio()
     sys.exit(main(sys.argv))

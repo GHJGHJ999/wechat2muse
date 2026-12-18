@@ -410,7 +410,7 @@ def _load_history():
     global _history
     if _history is None:
         try:
-            with open(HISTORY_FILE) as f:
+            with open(HISTORY_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             _history = data if isinstance(data, dict) else {}
         except Exception:
@@ -422,7 +422,7 @@ def _save_history():
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         tmp = f"{HISTORY_FILE}.tmp-{os.getpid()}"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(_history, f, ensure_ascii=False)
         os.chmod(tmp, 0o600)
         os.replace(tmp, HISTORY_FILE)

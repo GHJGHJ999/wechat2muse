@@ -82,6 +82,7 @@ _pin_paths()
 class Review29Test(unittest.TestCase):
     def setUp(self):
         _pin_paths()
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for base in (DATA_DIR, STATE_DIR):
             for name in os.listdir(base):
                 path = os.path.join(base, name)
@@ -216,7 +217,7 @@ class BindLockTest(Review29Test):
         fd, token = lock
         self.assertIsInstance(fd, int)
         self.assertTrue(token)
-        with open(ilink._bind_lock_path()) as f:
+        with open(ilink._bind_lock_path(), encoding="utf-8") as f:
             content = json.load(f)
         self.assertEqual(content["pid"], os.getpid())
         self.assertEqual(content["token"], token)
@@ -224,7 +225,7 @@ class BindLockTest(Review29Test):
         self.assertFalse(os.path.exists(ilink._bind_lock_path()))
 
     def test_stale_lock_with_dead_pid_is_taken_over(self):
-        with open(ilink._bind_lock_path(), "w") as f:
+        with open(ilink._bind_lock_path(), "w", encoding="utf-8") as f:
             json.dump({"pid": 999999, "token": "old",
                        "started_at": 1}, f)
         old = time.time() - 3600
@@ -234,7 +235,7 @@ class BindLockTest(Review29Test):
         ilink._release_bind_lock(lock)
 
     def test_old_lock_with_live_pid_is_not_stolen(self):
-        with open(ilink._bind_lock_path(), "w") as f:
+        with open(ilink._bind_lock_path(), "w", encoding="utf-8") as f:
             json.dump({"pid": os.getpid(), "token": "mine",
                        "started_at": 1}, f)
         old = time.time() - 3600
@@ -248,7 +249,7 @@ class BindLockTest(Review29Test):
         self.assertIsNotNone(lock)
         fd, _token = lock
         # Simulate a steal: the file now belongs to someone else.
-        with open(ilink._bind_lock_path(), "w") as f:
+        with open(ilink._bind_lock_path(), "w", encoding="utf-8") as f:
             json.dump({"pid": 999999, "token": "someone-else",
                        "started_at": 1}, f)
         ilink._release_bind_lock(lock)
@@ -279,26 +280,31 @@ class KeyedProactiveConcurrencyTest(Review29Test):
             results = []
 
             def run():
-                with contextlib.redirect_stdout(io.StringIO()):
-                    results.append(ilink.cmd_proactive("u1", "hello",
-                                                       key="k-conc"))
-            threads = [threading.Thread(target=run) for _ in range(2)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+                results.append(ilink.cmd_proactive("u1", "hello",
+                                                   key="k-conc"))
+            # One capture around both threads: redirect_stdout swaps a
+            # process-global stream, so a redirect per thread would
+            # restore the other's buffer and leave sys.stdout wrong.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                threads = [threading.Thread(target=run) for _ in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
         finally:
             for p in reversed(patches):
                 p.stop()
         self.assertEqual(sorted(results), [0, 0])
         self.assertEqual(len(sends), 1)
+        self.assertEqual(out.getvalue().count("SEND_ALREADY_SENT"), 1)
 
 
 class VersionNotifyConcurrencyTest(Review29Test):
     def test_concurrent_runs_send_each_owner_once(self):
-        with open(ilink.VERSION_NOTIFY_FILE, "w") as f:
+        with open(ilink.VERSION_NOTIFY_FILE, "w", encoding="utf-8") as f:
             json.dump({"subscribed": ["owner-1"], "notified": {}}, f)
-        with open(ilink.CONTACTS_FILE, "w") as f:
+        with open(ilink.CONTACTS_FILE, "w", encoding="utf-8") as f:
             json.dump({"owner-1": {"context_token": "ctx"}}, f)
         sends = []
 
@@ -325,12 +331,12 @@ class VersionNotifyConcurrencyTest(Review29Test):
                 t.join()
         self.assertEqual(sorted(results), [0, 0])
         self.assertEqual(sends, ["owner-1"])
-        with open(ilink.VERSION_NOTIFY_FILE) as f:
+        with open(ilink.VERSION_NOTIFY_FILE, encoding="utf-8") as f:
             state = json.load(f)
         self.assertEqual(state["notified"], {"owner-1": "v9.9.9"})
 
     def test_no_subscribers_is_quiet_success(self):
-        with open(ilink.VERSION_NOTIFY_FILE, "w") as f:
+        with open(ilink.VERSION_NOTIFY_FILE, "w", encoding="utf-8") as f:
             json.dump({"subscribed": [], "notified": {}}, f)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -365,7 +371,7 @@ class UpdateToReviewTest(Review29Test):
         ilink.VERSION = "1.2.0"
         self.addCleanup(setattr, ilink, "VERSION", self._old_version)
         self.script = os.path.join(DATA_DIR, "ilink.py")
-        with open(self.script, "w") as f:
+        with open(self.script, "w", encoding="utf-8") as f:
             f.write('VERSION = "1.2.0"\nprint("old")\n')
 
     def _run_update(self, notes_body, compare_files, agents_content):
@@ -397,7 +403,7 @@ class UpdateToReviewTest(Review29Test):
             "ilink.py sha256: " + "0" * 64, ["ilink.py"], None)
         self.assertEqual(code, 1)
         self.assertIn("UPDATE_FAILED:verify:hash_mismatch", out)
-        with open(self.script) as f:
+        with open(self.script, encoding="utf-8") as f:
             self.assertIn('VERSION = "1.2.0"', f.read())
 
     def test_hash_match_installs(self):
@@ -405,7 +411,7 @@ class UpdateToReviewTest(Review29Test):
         code, out = self._run_update(
             f"ilink.py sha256: {digest}", ["ilink.py"], None)
         self.assertEqual(code, 0, out)
-        with open(self.script) as f:
+        with open(self.script, encoding="utf-8") as f:
             self.assertIn('VERSION = "1.3.0"', f.read())
 
     def test_agents_download_failure_warns_but_updates(self):
@@ -417,7 +423,7 @@ class UpdateToReviewTest(Review29Test):
         self.assertEqual(code, 0, out)
         self.assertIn("CONTRACT:AGENTS.md:download-failed", out)
         self.assertFalse(os.path.exists(os.path.join(DATA_DIR, "AGENTS.md.new")))
-        with open(self.script) as f:
+        with open(self.script, encoding="utf-8") as f:
             self.assertIn('VERSION = "1.3.0"', f.read())
 
 
@@ -482,7 +488,7 @@ class StatsCorruptTest(Review29Test):
             json.dumps([1, 2, 3]),
             "not json at all",
         ]
-        with open(ilink.SEND_AUDIT_FILE, "w") as f:
+        with open(ilink.SEND_AUDIT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         os.makedirs(ilink.MEDIA_DIR, exist_ok=True)
         buf = io.StringIO()
@@ -497,10 +503,10 @@ class HealthTailTest(Review29Test):
         # Fix4 L-30: health must NOT print the raw tail line (it can
         # carry message text) — only the error type + timestamp.
         # The huge-log part still matters: only the tail is read.
-        with open(ilink.SESSION_FILE, "w") as f:
+        with open(ilink.SESSION_FILE, "w", encoding="utf-8") as f:
             json.dump({"bot_token": "tok",
                        "login_at": int(time.time()) - 60}, f)
-        with open(os.path.join(DATA_DIR, "poll.log"), "w") as f:
+        with open(os.path.join(DATA_DIR, "poll.log"), "w", encoding="utf-8") as f:
             for i in range(5000):
                 f.write(f"filler line {i} padding padding padding\n")
             f.write("[2026-12-15 10:00:00] POLL_ERROR: "
@@ -658,7 +664,7 @@ class AtomicWriteConcurrencyTest(Review29Test):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         self.assertIn(data["v"], (0, 1))
         leftovers = [n for n in os.listdir(DATA_DIR) if ".tmp-" in n]
@@ -667,7 +673,7 @@ class AtomicWriteConcurrencyTest(Review29Test):
 
 class AuditModeTest(Review29Test):
     def test_audit_file_is_600_after_append(self):
-        with open(ilink.SEND_AUDIT_FILE, "w") as f:
+        with open(ilink.SEND_AUDIT_FILE, "w", encoding="utf-8") as f:
             f.write("")
         os.chmod(ilink.SEND_AUDIT_FILE, 0o644)
         ilink._audit_send("send", "u1", "c1", "ok")
@@ -694,7 +700,7 @@ class LoginDeadlineTest(Review29Test):
                                   return_value={"qrcode": "QR-NEW"}), \
                 mock.patch.object(ilink, "_print_qrcode",
                                   return_value="QR-NEW"), \
-                mock.patch.object(ilink.time, "time",
+                mock.patch.object(ilink.time, "monotonic",
                                   side_effect=lambda: next(clock)), \
                 mock.patch.object(ilink.time, "sleep",
                                   return_value=None):

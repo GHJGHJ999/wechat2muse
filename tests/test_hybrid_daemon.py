@@ -16,6 +16,7 @@ Run from the repo root:
 """
 import contextlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -23,8 +24,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -130,6 +133,25 @@ class HybridDaemonTest(unittest.TestCase):
             return ""
         with open(path) as f:
             return f.read()
+
+    @unittest.skipIf(ilink.fcntl is None, "the daemon needs fcntl (POSIX)")
+    def test_start_sweeps_temp_files_left_by_a_crash(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        old = time.time() - 7200
+        stale = [os.path.join(self.bridge, f"session.json.tmp-{gone.pid}-1"),
+                 os.path.join(self.state, f"ilink-pending.json.tmp-{gone.pid}-1")]
+        young = os.path.join(self.bridge, f"contacts.json.tmp-{gone.pid}-1")
+        for path in stale + [young]:
+            with open(path, "w") as f:
+                f.write("x")
+        for path in stale:
+            os.utime(path, (old, old))
+        ilink.api = make_fake_server()
+        self.run_daemon_once()
+        self.assertEqual([p for p in stale if os.path.exists(p)], [])
+        self.assertTrue(os.path.exists(young), "a young temp file may be live")
+        self.assertIn("SWEPT_TMP: removed 2", self.daemon_log())
 
     def test_once_lands_batch_commits_and_lights_typing(self):
         ilink.api = make_fake_server(
@@ -295,6 +317,193 @@ class HybridDaemonTest(unittest.TestCase):
             [p for p, _ in self.calls].count("ilink/bot/getupdates"), 0)
         self.assertEqual(self.pending()["msgs"][0]["text"], "old")
 
+    def write_unclaimed_batch(self):
+        pending = os.path.join(self.state, "ilink-pending.json")
+        with open(pending, "w") as f:
+            json.dump({"msgs": [{"text": "unclaimed"}]}, f)
+        return pending
+
+    def test_wait_for_claim_runs_its_full_interval_while_unclaimed(self):
+        self.write_unclaimed_batch()
+        start = time.monotonic()
+        self.assertTrue(ilink._daemon_wait_for_claim(self.state, 0.3))
+        self.assertGreaterEqual(time.monotonic() - start, 0.29,
+                                "returned early with the batch still unclaimed")
+
+    def test_wait_for_claim_ends_the_moment_the_batch_is_claimed(self):
+        pending = self.write_unclaimed_batch()
+        claimed = os.path.join(self.state, "ilink-processing.json")
+        for label, claim in (
+                ("moved", lambda: os.replace(pending, claimed)),
+                ("truncated", lambda: open(pending, "w").close()),
+                ("deleted", lambda: os.remove(pending))):
+            self.write_unclaimed_batch()
+            timer = threading.Timer(0.1, claim)
+            timer.start()
+            start = time.monotonic()
+            self.assertTrue(ilink._daemon_wait_for_claim(self.state, 5), label)
+            elapsed = time.monotonic() - start
+            timer.join()
+            self.assertGreaterEqual(elapsed, 0.09, label)
+            self.assertLess(elapsed, 1.0, f"{label}: still sleeping blind")
+
+    def test_wait_for_claim_never_oversleeps_its_bound(self):
+        # Deterministic (fake clock): the pieces add up to exactly the
+        # requested interval, so the heartbeat/status cadence of the
+        # daemon loop does not drift, and no piece exceeds the check
+        # interval, so a claim is noticed within that long.
+        self.write_unclaimed_batch()
+        now = [100.0]
+        slept = []
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        with mock.patch.object(ilink.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(ilink.time, "sleep", fake_sleep):
+            self.assertTrue(ilink._daemon_wait_for_claim(self.state, 0.12))
+        self.assertAlmostEqual(sum(slept), 0.12, places=6)
+        self.assertGreater(len(slept), 1)
+        self.assertLessEqual(max(slept), ilink.DAEMON_CLAIM_CHECK_SECS + 1e-9)
+
+    def test_sleep_ignores_a_wall_clock_that_steps_back(self):
+        # NTP step / VM resume: the wall clock jumps back an hour on every
+        # read. A 0.3 s pause must still last 0.3 s, not hours of silence
+        # (no polling, a stale heartbeat).
+        ticks = itertools.count()
+        result = []
+        sleeper = threading.Thread(
+            target=lambda: result.append(ilink._daemon_sleep(0.3)))
+        with mock.patch.object(ilink.time, "time",
+                               lambda: 1.7e9 - 3600.0 * next(ticks)):
+            sleeper.start()
+            sleeper.join(5)
+            stuck = sleeper.is_alive()
+            ilink._daemon_stop_requested = True  # frees a stuck sleeper
+            sleeper.join(5)
+        self.assertFalse(stuck, "the pause followed the wall clock")
+        self.assertEqual(result, [True])
+
+    def test_sleep_is_not_cut_short_by_a_wall_clock_that_steps_forward(self):
+        ticks = itertools.count()
+        with mock.patch.object(ilink.time, "time",
+                               lambda: 1.7e9 + 3600.0 * next(ticks)):
+            start = time.monotonic()
+            self.assertTrue(ilink._daemon_sleep(0.3))
+        self.assertGreaterEqual(time.monotonic() - start, 0.29)
+
+    def test_wait_for_claim_returns_at_once_when_nothing_is_pending(self):
+        start = time.monotonic()
+        self.assertTrue(ilink._daemon_wait_for_claim(self.state, 5))
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_wait_for_claim_honours_a_stop_request(self):
+        self.write_unclaimed_batch()
+        ilink._daemon_stop_requested = True
+        start = time.monotonic()
+        self.assertFalse(ilink._daemon_wait_for_claim(self.state, 5))
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    @unittest.skipIf(ilink.fcntl is None, "the daemon needs fcntl (POSIX)")
+    def test_daemon_polls_again_a_blink_after_the_worker_claims(self):
+        # A batch sits unclaimed, so the daemon holds off polling. The
+        # moment the worker claims it (mv to processing) the daemon must
+        # move on — it used to sleep out a blind 2 s first, so a second
+        # message sent right behind the first reached the worker 2 s late.
+        pending = self.write_unclaimed_batch()
+        polled = []
+
+        def fake_api(method, path, body=None, token=None, timeout=40):
+            if path == "ilink/bot/getupdates":
+                polled.append(time.monotonic())
+                ilink._daemon_stop_requested = True  # one poll is enough
+                return {"code": 0, "msgs": [], "get_updates_buf": "BUF-0"}
+            raise AssertionError(f"unexpected api call: {path}")
+
+        ilink.api = fake_api
+        status = os.path.join(self.state, "ilink-daemon-status.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner = threading.Thread(target=ilink.cmd_daemon,
+                                      kwargs=dict(state_dir=self.state))
+            runner.start()
+            try:
+                deadline = time.monotonic() + 10
+                while True:  # wait until the daemon is parked on the batch
+                    try:
+                        with open(status) as f:
+                            if json.load(f).get("poll") == "waiting":
+                                break
+                    except (OSError, ValueError):
+                        pass
+                    if time.monotonic() > deadline:
+                        self.fail("the daemon never parked on the batch")
+                    time.sleep(0.02)
+                time.sleep(0.15)
+                self.assertEqual(polled, [], "polled over an unclaimed batch")
+                claimed_at = time.monotonic()
+                os.replace(pending,
+                           os.path.join(self.state, "ilink-processing.json"))
+                runner.join(10)
+            finally:
+                ilink._daemon_stop_requested = True
+                runner.join(10)
+        self.assertFalse(runner.is_alive())
+        self.assertEqual(len(polled), 1)
+        self.assertLess(polled[0] - claimed_at, 1.0,
+                        "the daemon slept on after the batch was claimed")
+
+    @unittest.skipIf(ilink.fcntl is None, "the daemon needs fcntl (POSIX)")
+    def test_a_skipped_landing_is_retried_a_blink_after_the_claim(self):
+        # While a poll is in flight the hook recycles a stale batch into
+        # pending, so the freshly fetched batch cannot land (and its
+        # cursor must not commit). The daemon then waits for the worker
+        # to claim the recycled batch and must re-poll as soon as it does.
+        pending = os.path.join(self.state, "ilink-pending.json")
+        polled = []
+        cursors = []
+
+        def fake_api(method, path, body=None, token=None, timeout=40):
+            if path == "ilink/bot/getupdates":
+                polled.append(time.monotonic())
+                cursors.append((body or {}).get("get_updates_buf"))
+                if len(polled) == 1:
+                    with open(pending, "w") as f:
+                        json.dump({"msgs": [{"text": "recycled"}]}, f)
+                    return {"code": 0, "msgs": [OWNER_MSG],
+                            "get_updates_buf": "BUF-1"}
+                ilink._daemon_stop_requested = True
+                return {"code": 0, "msgs": [], "get_updates_buf": "BUF-0"}
+            raise AssertionError(f"unexpected api call: {path}")
+
+        ilink.api = fake_api
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner = threading.Thread(target=ilink.cmd_daemon,
+                                      kwargs=dict(state_dir=self.state))
+            runner.start()
+            try:
+                deadline = time.monotonic() + 10
+                while "LAND_SKIPPED" not in self.daemon_log():
+                    if time.monotonic() > deadline:
+                        self.fail("the landing was never skipped")
+                    time.sleep(0.02)
+                time.sleep(0.15)
+                self.assertEqual(len(polled), 1, "re-polled over a batch "
+                                 "that is still unclaimed")
+                claimed_at = time.monotonic()
+                os.replace(pending,
+                           os.path.join(self.state, "ilink-processing.json"))
+                runner.join(10)
+            finally:
+                ilink._daemon_stop_requested = True
+                runner.join(10)
+        self.assertFalse(runner.is_alive())
+        self.assertEqual(len(polled), 2)
+        self.assertLess(polled[1] - claimed_at, 1.0,
+                        "the daemon slept on after the batch was claimed")
+        self.assertEqual(cursors, ["BUF-0", "BUF-0"],
+                         "the skipped batch's cursor must not commit")
+
     def test_commit_pending_flushed_before_poll(self):
         staging = os.path.join(self.state, "ilink-commit-pending.json")
         with open(staging, "w") as f:
@@ -448,6 +657,63 @@ class HybridDaemonTest(unittest.TestCase):
         ilink._daemon_request_stop(signal.SIGTERM, None)
         self.assertTrue(ilink._daemon_stop_requested)
 
+    def test_stop_signal_cuts_the_long_poll_wait_and_only_that(self):
+        # Anywhere else the handler just sets the flag and the round
+        # finishes; while the daemon is parked in the long poll nothing
+        # has been fetched, so the wait is abandoned (once).
+        self.assertFalse(ilink._daemon_interruptible)
+        ilink._daemon_request_stop(signal.SIGTERM, None)  # must not raise
+        self.assertTrue(ilink._daemon_stop_requested)
+        ilink._daemon_stop_requested = False
+        ilink._daemon_interruptible = True
+        self.addCleanup(setattr, ilink, "_daemon_interruptible", False)
+        with self.assertRaises(ilink._DaemonPollInterrupted):
+            ilink._daemon_request_stop(signal.SIGTERM, None)
+        self.assertTrue(ilink._daemon_stop_requested)
+        self.assertFalse(ilink._daemon_interruptible, "one-shot")
+        ilink._daemon_request_stop(signal.SIGINT, None)  # second one: no raise
+
+    def test_the_interrupt_window_covers_only_the_server_wait(self):
+        seen = []
+
+        def fake_api(method, path, body=None, token=None, timeout=40):
+            seen.append(ilink._daemon_interruptible)
+            raise RuntimeError("connection reset")
+
+        ilink.api = fake_api
+        status, payload = ilink._poll_round()
+        self.assertEqual(status, "poll_error")
+        self.assertEqual(seen, [True], "armed while waiting on the server")
+        self.assertFalse(ilink._daemon_interruptible, "disarmed afterwards")
+
+        def fake_api_ok(method, path, body=None, token=None, timeout=40):
+            seen.append(ilink._daemon_interruptible)
+            return {"code": 0, "msgs": [], "get_updates_buf": "BUF-0"}
+
+        ilink.api = fake_api_ok
+        self.assertEqual(ilink._poll_round()[0], "ok")
+        self.assertEqual(seen, [True, True])
+        self.assertFalse(ilink._daemon_interruptible)
+
+    @unittest.skipIf(ilink.fcntl is None, "the daemon needs fcntl (POSIX)")
+    def test_an_interrupted_poll_ends_the_loop_without_an_error(self):
+        # What the signal handler raises mid-poll: the daemon must stop
+        # cleanly — no poll_error status, no log line, cursor untouched.
+        def fake_api(method, path, body=None, token=None, timeout=40):
+            raise ilink._DaemonPollInterrupted()
+
+        ilink.api = fake_api
+        seen = self.spy_status_writes()
+        out = self.run_daemon_once()
+        self.assertIn("DAEMON_STOP", out)
+        polls = [p for p, _ in seen]
+        self.assertNotIn("poll_error", polls)
+        self.assertIn("stopped", polls)
+        self.assertNotIn("POLL_ERROR", self.daemon_log())
+        with open(os.path.join(self.bridge, "session.json")) as f:
+            self.assertEqual(json.load(f)["cursor"], "BUF-0")
+        self.assertIsNone(self.pending())
+
 
 class HybridDaemonSubprocessTest(unittest.TestCase):
     """SIGTERM graceful stop, via the real CLI (no session -> the
@@ -490,6 +756,120 @@ class HybridDaemonSubprocessTest(unittest.TestCase):
         self.assertIn("DAEMON_STOP", log)
         with open(os.path.join(state, "ilink-daemon-status.json")) as f:
             self.assertEqual(json.load(f)["poll"], "stopped")
+
+
+@unittest.skipIf(ilink.fcntl is None, "the daemon needs fcntl (POSIX)")
+class HybridDaemonLongPollStopTest(unittest.TestCase):
+    """A real daemon process, a real SIGTERM, and a server that holds the
+    long poll: the stop must not wait for the server."""
+
+    HOLD_SECS = 120  # far beyond anything the test would tolerate
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ilink-hybrid-longpoll-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.bridge = os.path.join(self.tmp, "bridge")
+        self.state = os.path.join(self.tmp, "state")
+        os.makedirs(self.bridge)
+        os.makedirs(self.state)
+        with open(os.path.join(self.bridge, "session.json"), "w") as f:
+            json.dump({"bot_token": "tok", "cursor": "BUF-0"}, f)
+        with open(os.path.join(self.bridge, "owner.json"), "w") as f:
+            json.dump({"owner_id": "u1", "owner_ids": ["u1"]}, f)
+        self.polling = threading.Event()
+        self.release = threading.Event()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                outer.polling.set()
+                outer.release.wait(outer.HOLD_SECS)
+                body = b'{"code": 0, "msgs": [], "get_updates_buf": "BUF-0"}'
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever,
+                         daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.release.set)
+
+    def start_daemon(self):
+        env = {k: v for k, v in os.environ.items()
+               if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+        env.update({
+            "ILINK_DATA_DIR": self.bridge,
+            "ILINK_HOOK_STATE_DIR": self.state,
+            "ILINK_BASE_URL": f"http://127.0.0.1:{self.server.server_port}",
+            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
+        })
+        return subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "ilink.py"),
+             "daemon", "--state-dir", self.state],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True)
+
+    def stop_and_time(self, proc, sig):
+        self.assertTrue(self.polling.wait(20), "the daemon never polled")
+        time.sleep(0.2)  # let it settle into the blocking read
+        start = time.monotonic()
+        proc.send_signal(sig)
+        try:
+            out, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate()
+            self.fail("the daemon sat out the long poll after the signal:\n"
+                      + out)
+        return time.monotonic() - start, out
+
+    def check_clean_stop(self, proc, out):
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("DAEMON_STOP", out)
+        self.assertNotIn("Traceback", out)
+        with open(os.path.join(self.state, "ilink-daemon-status.json")) as f:
+            self.assertEqual(json.load(f)["poll"], "stopped")
+        with open(os.path.join(self.state, "ilink-daemon.log")) as f:
+            log = f.read()
+        self.assertNotIn("POLL_ERROR", log)
+        with open(os.path.join(self.bridge, "session.json")) as f:
+            self.assertEqual(json.load(f)["cursor"], "BUF-0")
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "ilink-pending.json")))
+
+    def test_sigterm_during_the_long_poll_stops_at_once(self):
+        proc = self.start_daemon()
+        try:
+            elapsed, out = self.stop_and_time(proc, signal.SIGTERM)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.check_clean_stop(proc, out)
+        self.assertLess(elapsed, 5.0, "stop waited for the server")
+
+    def test_sigint_during_the_long_poll_stops_at_once(self):
+        proc = self.start_daemon()
+        try:
+            elapsed, out = self.stop_and_time(proc, signal.SIGINT)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.check_clean_stop(proc, out)
+        self.assertLess(elapsed, 5.0, "stop waited for the server")
 
 
 if __name__ == "__main__":

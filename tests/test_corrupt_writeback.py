@@ -53,9 +53,10 @@ def _pin_paths():
         json.dump({"u1": {"context_token": "ctx-1"}}, f)
     with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
         json.dump({"owner_id": "u1", "owner_ids": ["u1"]}, f)
+    ilink._db_forget_all()  # Windows cannot delete an open database
     for p in (ilink.SEEN_FILE, ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE,
               ilink.SEND_LEDGER_LOCK_FILE, ilink.DELIVERY_PENDING_FILE,
-              ilink.QUOTE_CACHE_FILE,
+              ilink.QUOTE_CACHE_FILE, *ilink._db_files(),
               os.path.join(DATA_DIR, "unknown_senders.json")):
         try:
             os.remove(p)

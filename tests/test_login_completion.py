@@ -15,11 +15,14 @@ Run from the repo root:
 """
 import contextlib
 import io
+import itertools
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-login-")
@@ -166,6 +169,26 @@ class LoginCompletionTest(unittest.TestCase):
         code, out = run_login()
         self.assertEqual(code, 1)
         self.assertIn("LOGIN_FAILED:canceled", out)
+
+    def test_deadline_ignores_a_wall_clock_that_steps_back(self):
+        # The wall clock jumps back an hour on every read (NTP step, VM
+        # resume). The wait is a duration: it must still end after
+        # wait_secs with LOGIN_TIMEOUT. A status script that runs dry
+        # turns into "canceled", so a deadline that never fires fails
+        # the assertions below instead of hanging.
+        ticks = itertools.count()
+        real_sleep = time.sleep
+        SCRIPT["statuses"] = [{"status": "waiting"}] * 200
+        with mock.patch.object(ilink.time, "time",
+                               lambda: 1.7e9 - 3600.0 * next(ticks)), \
+                mock.patch.object(ilink.time, "sleep",
+                                  lambda _s: real_sleep(0.02)):
+            start = time.monotonic()
+            code, out = run_login(wait_secs=1)
+            elapsed = time.monotonic() - start
+        self.assertEqual(code, 1)
+        self.assertIn("LOGIN_TIMEOUT", out)
+        self.assertLess(elapsed, 3)
 
 
 if __name__ == "__main__":

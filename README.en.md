@@ -88,7 +88,7 @@ keeps a stranger from talking their way onto the allowlist.
   occasionally accepts a message but drops the receipt; a blind retry means
   the user gets two copies)
 - **Inbound dedupe** — the server occasionally redelivers the same message;
-  poll filters by `message_id` (last 500 persisted to disk), so one message
+  poll filters by `message_id` (last 2000 persisted to disk), so one message
   never gets two replies
 - **Owner allowlist** — only senders listed in `owner.json` can wake the
   bot (enforced in code; one bridge binds one WeChat account at a time —
@@ -127,6 +127,14 @@ keeps a stranger from talking their way onto the allowlist.
   (pre-login environment check), `smoke-test` (end-to-end self-check),
   `prune-media` (media retention cleanup), `rotate-chatlog` (monthly
   chatlog archiving); see the cheat sheet below
+- **A faster, sturdier core (1.4)** — the send ledger and quote cache
+  live in SQLite (the cost of one send no longer grows with the ledger),
+  an HTTP keep-alive connection pool, the daemon resumes polling about
+  50 ms after a worker claims a batch and can stop at once in the middle
+  of a long poll, every timer runs on a monotonic clock; a process
+  killed at any write point never loses or repeats a reply. Numbers —
+  and the plain truth about where 100× was not reached — are in
+  "Performance and reliability (1.4)" below
 - **Human-like replies, polished** — replies read like a human texting:
   long sentences are broken into short ones, conclusion first, then
   detail, in plain words with no template phrasing; content that
@@ -258,6 +266,157 @@ cron anchor.
 
 Details: `examples/muse-hook/README.md` and `AGENTS.md` §2, §2.5, §4.
 
+## Performance and reliability (1.4)
+
+1.4 went through the bridge's foundations again: state storage, the network
+layer, the daemon's main loop, crash recovery. The goal was a single one:
+**external behaviour unchanged to the byte, only faster and sturdier**.
+"Unchanged" is not taken on trust — it is checked by controlled experiments
+(see "How it was verified" below).
+
+### What changed
+
+- **The send ledger and the quote cache moved to SQLite**
+  (`send_ledger.db`, `quote_cache.db`; WAL + `synchronous=FULL`). 1.3 read
+  the whole ledger (keys kept up to 30 days) into memory, changed one row
+  and rewrote everything for every single reply, so the cost grew linearly
+  with the ledger; now only the one key is read and written, a constant
+  cost. The old JSON files are imported once on first use (the original is
+  renamed to `.migrated`, never deleted); `ilink.py rollback` exports the
+  database back to the old JSON before restoring older code;
+  `ilink.py ledger-dump [--key <id>]` prints the ledger in the old JSON
+  shape for inspection and rollback.
+- **HTTP keep-alive connection pool**: the resident daemon's poll /
+  typing / commit requests reuse one (TLS) connection instead of
+  handshaking each time (new connections per request: 1.0 → 0.06).
+- **"Typing…" moved off the critical path**: the indicator is decoration,
+  yet 1.3 put its two network round trips (`getconfig` + `sendtyping`)
+  between landing a batch and committing its cursor, so on a slow link
+  every message waited for them; now one background thread sends it and
+  the main loop commits as usual (at a link RTT of 40 ms the cursor commit
+  went from 213.6 to 15.4 ms).
+- **A daemon that reacts faster**: it resumes polling about 50 ms after a
+  worker claims a batch (1.3 slept a fixed 2 s); SIGTERM / SIGINT end it
+  at once even in the middle of the ~35 s long poll (that round has fetched
+  nothing yet, so abandoning it loses nothing) — 1.3 waited for the poll to
+  return, `systemctl restart` no longer does.
+- **Every "how long" runs on a monotonic clock**: the 10-minute binding
+  window, the login wait, retry budgets, the daemon's timeouts. A wall-clock
+  step (NTP, a VM resume) can no longer stretch or cut the binding window —
+  `AGENTS.md` says "never widen it", and the code now guarantees it.
+- **Crash safety**: with the process killed before and after every fsync,
+  rename, request sent and reply received, and SQLite commit, no reply is
+  lost and none is repeated (a retry reuses the same `client_id`). Temp
+  files `*.tmp-<pid>-*` left by a killed writer are swept when the daemon
+  starts (`SWEPT_TMP` in its log).
+- **Hostile input no longer crashes it**: odd-shaped JSON from the server,
+  lone surrogates in a message, argv / stdin that is not valid UTF-8 — 1.3
+  raised a Python traceback or silently dropped data, now each is handled
+  cleanly; the send side gains `SEND_TEXT_INVALID` (same family as
+  `SEND_TEXT_EMPTY` / `SEND_TEXT_LOOKS_LIKE_FLAG`: refused, never retried,
+  one `refused` audit line).
+
+### Measured
+
+Environment: WSL2 / ext4 / Python 3.10 / 12 cores; a local mock server (the
+real iLink server is never contacted); 1.3.3 and 1.4 run in turn on the same
+machine with the same scripts (`bench/`). Hot state = a send ledger of
+15 000 keys, a quote cache of 10 000 entries, 2000 seen ids (production scale).
+
+| Scenario | 1.3.3 | 1.4 | Speed-up |
+| --- | ---: | ---: | ---: |
+| message arrives → on disk (daemon, direct link) | 61.1 ms | 5.5 ms | 11× |
+| message arrives → cursor committed (link RTT 40 ms) | 213.6 ms | 15.4 ms | 14× |
+| message arrives → cursor committed (direct link) | 73.6 ms | 16.5 ms | 4.5× |
+| "typing…" lit (direct / RTT 40 ms) | 65.2 / 205.1 ms | 8.2 / 52.6 ms | 8× / 3.9× |
+| one `poll` + `commit` round | 65–72 ms | 9.3–10.0 ms | 6.6–7.7× |
+| CLI `ilink.py send`, ledger of 15 k keys | 346.5 ms | 95.0 ms | 3.6× |
+| same, 100 k keys | 1504 ms | 92.6 ms | 16× |
+| same, 500 k keys | 7320 ms | 100.3 ms | 73× |
+| one in-process send, ledger of 15 k keys | 267 ms | 3.0 ms | 88× |
+| same, 100 k keys | 1461 ms | 3.1 ms | 477× |
+| same, 500 k keys | 7188 ms | 3.3 ms | 2200× |
+| `ilink.py send` peak memory, 500 k keys | 656 MiB | 35 MiB | 18.6× |
+| 2000-message burst landed | 80.6 ms | 58.0 ms | 1.4× |
+| 32 MiB file send / receive | 241 / 212 ms | 179 / 168 ms | 1.4× / 1.3× |
+| cold start (process start + imports) | 68.2 ms | 71.4 ms | on par |
+
+Sustained load (`bench/soak.py`: 90 s, on average 4 messages/s plus one
+burst of 50 at second 30, link RTT 20 ms; all 410 messages answered, zero
+violations):
+
+| Metric | 1.3.3 | 1.4 | Speed-up |
+| --- | ---: | ---: | ---: |
+| message → claimable by the worker, p50 / p99 | 1292 / 5592 ms | 22 / 277 ms | 58× / 20× |
+| message → cursor committed, p50 / p99 | 1370 / 5668 ms | 19 / 192 ms | 73× / 30× |
+| message → reply delivered, p50 / p99 | 1527 / 5840 ms | 177 / 435 ms | 8.6× / 13× |
+| daemon CPU per message | 10.5 ms | 4.5 ms | 2.3× |
+| worker CPU per reply | 303 ms | 84 ms | 3.6× |
+| connections / requests | 214 / 214 | 327 / 977 | — |
+
+### Where 100× was not reached, and why
+
+What got past 100× is the **cost that grows with state size** (the bigger the
+ledger the slower 1.3 gets, 1.4 stays flat: from 100 k keys the in-process
+send is over 100× faster). The **daemon's reaction latency** improved
+58–73× (median). Everything else ran into a floor; each one is spelled out, no
+excuses invented:
+
+- **One CLI `ilink.py send` (≈ 93 ms)**: about 70–80 ms of that is starting
+  the Python interpreter, importing the standard library and compiling this
+  ~9.5k-line single-file script — 1.3 pays it too (cold start 68 ms vs
+  71 ms, on par). The algorithmic part went from "linear in the ledger" to
+  constant, so the bigger the ledger the bigger the gain (15 k: 3.6×,
+  100 k: 16×, 500 k: 73×), but at the 10–20 k keys typical in production the
+  ceiling is process start-up. Going further means a resident service or a
+  bytecode cache, which would break the "single file, replaced whole by
+  `update-to`" deployment contract, so it was not done.
+- **Durable commit (`poll` + `commit` ≈ 10 ms)**: one durable commit needs
+  at least 3 fsyncs (staging → seen ids → cursor) at 1.2–3.5 ms each. Going
+  lower means giving up "write to disk first, then advance the cursor" —
+  the no-message-lost guarantee — so it is not done.
+- **Media transfer (1.3–1.4×)**: bound by AES-128-ECB and md5 bandwidth, not
+  by Python code.
+- **A 2000-message burst (1.4×)**: JSON parsing and per-batch persistence.
+- **"Typing…" on a slow link (3.9×)**: the `typing_ticket` has to be fetched
+  with `getconfig` before the indicator can light — one network round trip
+  the protocol dictates.
+- **End-to-end reply (8.6×)**: the floor is the worker's single
+  `ilink.py send` process (≈ 160 ms) plus the network round trips.
+- **One-time cost**: the old JSON ledger is imported on first use, about
+  12 µs per key (100 k keys ≈ 1 s, 500 k ≈ 6 s; memory grows with the ledger
+  size meanwhile), and only once.
+
+### How it was verified
+
+- **Unit tests**: 932 (`python3 -m unittest discover -s tests`), all green on
+  Linux.
+- **Differential testing** (`bench/differential.py`): the same scripted
+  sessions — every command, every error path, assorted server faults — run
+  against 1.3.3 and 1.4, comparing stdout, exit codes, the request sequence
+  on the wire and the state left on disk: of 19 scenarios, 17 are
+  byte-identical and 2 differ only in documented, reasoned ways (the
+  `ALLOWED` list, one reason per line). In the hostile-input scenario 1.3.3
+  breaks the contract in 32 of 53 steps (a traceback, silently dropped data,
+  no audit line…); 1.4 in none.
+- **Crash testing** (`bench/chaos.py`): the command is killed at every crash
+  point (send 21, send on a previous release's ledger with migration 31,
+  proactive 21, file send 27, commit 8, one daemon round 66 — 174 in all),
+  then random SIGKILL storms (daemon and sender processes killed at random,
+  the server randomly dropping / answering 500 / swallowing replies /
+  answering `ret=-2`; 200 messages each, including with the machine
+  saturated by CPU and synchronous disk writes): not one reply lost, not one
+  repeated.
+- **Soak and scaling** (`bench/soak.py`, `bench/scaling.py`): 90 s of
+  sustained load, 410/410 answered, zero violations, daemon memory slope
+  0 KiB/min; ledgers from 1 k to 500 k keys.
+- **The tests themselves were put through the wringer**: every new test
+  group and harness got mutation testing (a defect injected into a
+  throwaway copy to see whether the tests catch it): all 93 defects caught.
+
+How to run these harnesses, and the house rules for them, are in
+`CONTRIBUTING.md` ("Performance and robustness harnesses").
+
 ## Quick start
 
 ```bash
@@ -329,6 +488,7 @@ python3 ilink.py update-to <tag> [--hook-dir <dir>]    # install a Release tag (
 python3 ilink.py rollback [--hook-dir <dir>]           # restore from the newest .bak-* backup
 python3 ilink.py watchdog [--max-age-mins N]           # hook heartbeat watchdog (default 30 minutes)
 python3 ilink.py stats                                 # offline snapshot (no server calls)
+python3 ilink.py ledger-dump [--key <id>]              # print the send ledger in the old JSON shape (inspection / rollback)
 python3 ilink.py preflight                             # pre-login environment check
 python3 ilink.py rotate-chatlog                        # archive past-month chatlog lines
 python3 ilink.py prune-media [--dry-run]               # media retention cleanup (default 30 days + 500MB)
@@ -418,6 +578,13 @@ The data directory defaults to `./data/` and can be overridden with the
   doing?", "forget what I said above"); actions that must execute
   exactly (subscribe/unsubscribe/install update) use exact keyword
   matching instead of slashes.
+- **Platform: Linux / macOS (POSIX) is the target, Windows runs only part
+  of it**: the driver lock and the other file locks need `fcntl`, which
+  native Windows lacks — the locks degrade, `ilink.py daemon` refuses to
+  start (`DAEMON_LOCK_ERROR`), and about 50 tests in the suite need POSIX.
+  On Windows use WSL, or treat it only as a place to run one-shot commands
+  such as `qrcode` / `login`. CI runs on Linux only (Python 3.10 / 3.11 /
+  3.12).
 
 ## Incident log: the night the bot sent "--key"
 

@@ -66,6 +66,7 @@ class TokenStaleTest(unittest.TestCase):
         ilink.SEND_AUDIT_FILE = os.path.join(DATA_DIR, "send_audit.jsonl")
         ilink.SEND_LEDGER_FILE = os.path.join(DATA_DIR, "send_ledger.json")
         ilink.TOKEN_STALE_FILE = os.path.join(DATA_DIR, "token_stale.json")
+        ilink._db_forget_all()  # Windows cannot delete an open database
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):

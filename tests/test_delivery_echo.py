@@ -48,9 +48,10 @@ def _pin_paths(testcase):
         json.dump({"bot_token": "tok"}, f)
     with open(ilink.CONTACTS_FILE, "w") as f:
         json.dump({"u1": {"context_token": "ctx-1"}}, f)
+    ilink._db_forget_all()  # Windows cannot delete an open database
     for p in (ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE,
               ilink.SEND_LEDGER_LOCK_FILE, ilink.DELIVERY_PENDING_FILE,
-              ilink.QUOTE_CACHE_FILE):
+              ilink.QUOTE_CACHE_FILE, *ilink._db_files()):
         try:
             os.remove(p)
         except FileNotFoundError:
