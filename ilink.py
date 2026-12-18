@@ -5,6 +5,7 @@ Usage:
   ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
   ilink.py status <qrcode>     # poll scan status once (JSON)
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
+  ilink.py login-pin <digits>  # hand the digits the phone shows to a waiting `login` (LOGIN_PIN_REQUIRED)
   ilink.py bind [seconds] [--force]  # one 10-min owner-binding window (first sender wins + welcome)
                                # --force only: open the window even when owner.json exists but is corrupt
                                # (default refuses with BIND_OWNER_CONFIG_ERROR; inspect/restore first)
@@ -1158,6 +1159,88 @@ VERSION = "1.4.0"
 # and the server still accepted it, but the declared client is then
 # years behind. Bumped 2026-11-23 by user decision.
 CHANNEL_VERSION = "2.4.10"
+
+# --- Client identity ----------------------------------------------------------
+# What the official client (Tencent/openclaw-weixin, docs/protocol.md) declares
+# on every API call, and the bridge used to leave out:
+#   * headers  iLink-App-Id: bot   and   iLink-App-ClientVersion: the plugin
+#     version packed as 0x00MMNNPP and written as a decimal string;
+#   * base_info {channel_version, bot_agent}.
+# The server reads only the first three numbers of channel_version and treats
+# everything after them as a free suffix; the protocol notes tell a host that
+# has a version of its own to keep the plugin version in the first three
+# numbers and put its own after a "/" ("3.0.1/hermes-1.2.0"). That is exactly
+# what is sent here: the numbers stay CHANNEL_VERSION, the bridge identifies
+# itself after the slash. bot_agent is an observability string (UA grammar,
+# ASCII, <= 256 bytes) and is never used for authentication or routing.
+# Kill switch: ILINK_CLIENT_IDENTITY=0 restores the exact pre-1.5 wire format
+# (no extra headers, base_info with channel_version only).
+# Overrides: ILINK_CHANNEL_VERSION (full string, must start with N.N.N) and
+# ILINK_BOT_AGENT (sanitised to the UA grammar).
+ILINK_APP_ID = "bot"
+HOST_TAG_NAME = "wechat2muse"
+_CHANNEL_VERSION_RE = re.compile(r"^[vV]?(\d{1,3})\.(\d{1,3})\.(\d{1,3})")
+_BOT_AGENT_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9_.\-]{1,32}/[A-Za-z0-9_.+\-]{1,32}"
+    r"(?: \([\x20-\x27\x2A-\x7E]{1,64}\))?")
+BOT_AGENT_MAX_LEN = 256
+
+
+def _identity_enabled():
+    return os.environ.get("ILINK_CLIENT_IDENTITY", "1").strip() != "0"
+
+
+def _channel_version():
+    """The channel_version string sent in base_info (see above)."""
+    override = os.environ.get("ILINK_CHANNEL_VERSION", "").strip()
+    if (override and len(override) <= 64 and override.isascii()
+            and override.isprintable() and _CHANNEL_VERSION_RE.match(override)):
+        return override
+    if not _identity_enabled():
+        return CHANNEL_VERSION
+    return f"{CHANNEL_VERSION}/{HOST_TAG_NAME}-{VERSION}"
+
+
+def _client_version_uint(version=None):
+    """0x00MMNNPP for the first three numbers of `version` (default: the
+    declared channel version), as the official client computes it."""
+    m = _CHANNEL_VERSION_RE.match(version or _channel_version())
+    if not m:
+        return 0
+    major, minor, patch = (int(g) for g in m.groups())
+    return ((major & 0xFF) << 16) | ((minor & 0xFF) << 8) | (patch & 0xFF)
+
+
+def _sanitize_bot_agent(raw):
+    """UA-grammar sanitiser (same grammar the official client applies):
+    keep well-formed `Name/Version [(comment)]` tokens, drop the rest,
+    cap at BOT_AGENT_MAX_LEN bytes by dropping trailing tokens. Returns
+    "" when nothing valid remains."""
+    if not isinstance(raw, str):
+        return ""
+    kept, size = [], 0
+    for tok in _BOT_AGENT_TOKEN_RE.findall(raw.strip()):
+        add = len(tok) + (1 if kept else 0)
+        if size + add > BOT_AGENT_MAX_LEN:
+            break
+        kept.append(tok)
+        size += add
+    return " ".join(kept)
+
+
+def _bot_agent():
+    return (_sanitize_bot_agent(os.environ.get("ILINK_BOT_AGENT", ""))
+            or f"{HOST_TAG_NAME}/{VERSION}")
+
+
+def _base_info():
+    """The base_info object every authenticated API request carries."""
+    info = {"channel_version": _channel_version()}
+    if _identity_enabled():
+        info["bot_agent"] = _bot_agent()
+    return info
+
+
 VERSION_CHECK_URL = ("https://api.github.com/repos/gfydfhcf/"
                      "wechat-ilink-muse-bridge/releases/latest")
 VERSION_NOTIFY_FILE = os.path.join(BRIDGE, "version_notify.json")
@@ -3873,13 +3956,13 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
             try:
                 data = api("POST", "ilink/bot/getupdates",
                            {"get_updates_buf": buf,
-                            "base_info": {"channel_version": CHANNEL_VERSION}},
+                            "base_info": _base_info()},
                            token=token, timeout=40)
             except Exception as e:
                 print(f"BIND_ERROR:{e}", file=sys.stderr, flush=True)
                 time.sleep(min(2, max(0, deadline - time.monotonic())))
                 continue
-            if data.get("code") == -14:
+            if is_stale_response(data):
                 print("TOKEN_EXPIRED")
                 return 2
             new_buf = data.get("get_updates_buf") or buf
@@ -3962,9 +4045,118 @@ def headers(token=None):
         "AuthorizationType": "ilink_bot_token",
         "X-WECHAT-UIN": base64.b64encode(uin.encode()).decode(),
     }
+    if _identity_enabled():
+        # Declared by the official client on every request (see "Client
+        # identity" above); ILINK_CLIENT_IDENTITY=0 turns both off.
+        h["iLink-App-Id"] = ILINK_APP_ID
+        h["iLink-App-ClientVersion"] = str(_client_version_uint())
     if token:
         h["Authorization"] = f"Bearer {token}"
     return h
+
+
+# --- API error codes ------------------------------------------------------------
+# A failed call is reported through up to three numeric fields: the protocol
+# notes name `ret` and `errcode`, the responses this bridge was first written
+# against carry `code`. -14 in ANY of them is the session-expired signal (the
+# official client pauses an hour on it). The bridge used to look at `code`
+# only; a server that reports the same condition through `ret` or `errcode`
+# would have looked like an ordinary empty poll forever.
+_API_CODE_KEYS = ("code", "ret", "errcode")
+STALE_CODE = -14
+
+
+def _num(v):
+    """v when it is a real JSON number (not a bool, not a numeric string)."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def api_error_code(data):
+    """First non-zero numeric code among code / ret / errcode, 0 for none
+    (also 0 for anything that is not an object)."""
+    if isinstance(data, dict):
+        for k in _API_CODE_KEYS:
+            v = _num(data.get(k))
+            if v:
+                return v
+    return 0
+
+
+def is_stale_response(data):
+    """True when `code`, `ret` or `errcode` is -14 (stale/expired session)."""
+    return isinstance(data, dict) and any(
+        _num(data.get(k)) == STALE_CODE for k in _API_CODE_KEYS)
+
+
+def transport_error_kind(exc):
+    """Short class of a failed API call: dns | refused | reset | tls |
+    timeout | http_<status> | bad_response | network | error. Walks one
+    level of wrapping (urllib puts the real OSError in .reason). Never
+    raises."""
+    try:
+        if isinstance(exc, urllib.error.HTTPError):
+            return f"http_{exc.code}"
+        inner = exc
+        if isinstance(exc, urllib.error.URLError) and isinstance(
+                exc.reason, BaseException):
+            inner = exc.reason
+        if isinstance(inner, socket.gaierror):
+            return "dns"
+        if _ssl is not None and isinstance(inner, _ssl.SSLError):
+            # Older interpreters report a stalled TLS read as an SSLError
+            # whose text says "timed out"; that is a timeout, not a TLS fault.
+            return "timeout" if "timed out" in str(inner) else "tls"
+        if isinstance(inner, (TimeoutError, socket.timeout)):
+            return "timeout"
+        if isinstance(inner, ConnectionRefusedError):
+            return "refused"
+        if isinstance(inner, (ConnectionError, http.client.RemoteDisconnected)):
+            return "reset"
+        if isinstance(inner, (http.client.HTTPException, ValueError)):
+            return "bad_response"
+        if isinstance(inner, OSError):
+            return "network"
+    except Exception:
+        pass
+    return "error"
+
+
+def describe_transport_error(exc):
+    """`<kind>: <the exception's own text>` — so POLL_ERROR lines, health
+    and the daemon log tell a DNS failure from a refused connection, a TLS
+    problem, a timeout or an HTTP status at a glance."""
+    return f"{transport_error_kind(exc)}: {exc}"
+
+
+# --- Long-poll timeout ------------------------------------------------------------
+# The server holds a getupdates request for about 35 s and announces the figure
+# in `longpolling_timeout_ms`; the client must wait at least that long or every
+# round ends in a client-side timeout. The bridge hard-coded 40 s. It now
+# follows the server's hint (hint + 5 s of margin, clamped to 20..120 s), kept
+# in memory — the daemon learns it on its first answer, one-shot hook rounds
+# keep the default.
+LONGPOLL_TIMEOUT_DEFAULT_SECS = 40.0
+LONGPOLL_TIMEOUT_MARGIN_SECS = 5.0
+LONGPOLL_TIMEOUT_MIN_SECS = 20.0
+LONGPOLL_TIMEOUT_MAX_SECS = 120.0
+_longpoll_timeout_secs = LONGPOLL_TIMEOUT_DEFAULT_SECS
+
+
+def _longpoll_timeout():
+    return _longpoll_timeout_secs
+
+
+def _note_longpoll_hint(data):
+    """Adopt the server's longpolling_timeout_ms (1 s .. 5 min is taken at
+    face value, anything else ignored)."""
+    global _longpoll_timeout_secs
+    ms = _num(data.get("longpolling_timeout_ms")) if isinstance(data, dict) \
+        else None
+    if ms is None or not 1000 <= ms <= 300000:
+        return
+    _longpoll_timeout_secs = min(
+        max(ms / 1000.0 + LONGPOLL_TIMEOUT_MARGIN_SECS,
+            LONGPOLL_TIMEOUT_MIN_SECS), LONGPOLL_TIMEOUT_MAX_SECS)
 
 
 # --- HTTP transport: keep-alive pool for the JSON API -----------------------
@@ -4292,8 +4484,93 @@ def _loads_server_json(raw):
     return data
 
 
-def api(method, path, body=None, token=None, timeout=40):
-    url = f"{BASE_URL}/{path}"
+# --- API origin -------------------------------------------------------------------
+# The login confirmation returns the host the account is served from
+# (`baseurl`); the official client keeps it and sends every later call
+# there. The bridge stored it and never used it, so an account served from
+# another data centre kept talking to the default host. Rules:
+#   * ILINK_BASE_URL (an operator or sandbox override) always wins;
+#   * otherwise the saved baseurl is used when it passes the same checks as a
+#     login redirect: https, a bare host (no port other than 443, no path,
+#     no userinfo/query), and a host under an allowed domain (qq.com,
+#     wechat.com, plus whatever ILINK_HOST_ALLOW lists) — the bot token goes
+#     to this host, so a value from a file is never trusted blindly;
+#   * anything else falls back to the default host.
+# The login endpoints (get_bot_qrcode / get_qrcode_status) always start at
+# the fixed default host, as the official client does. Kill switch:
+# ILINK_USE_SESSION_BASEURL=0.
+API_HOST_SUFFIXES = ("qq.com", "wechat.com")
+_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+                      r"(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+_LOGIN_PATH_PREFIXES = ("ilink/bot/get_bot_qrcode", "ilink/bot/get_qrcode_status")
+
+
+def _host_allowed(host):
+    """True for a bare DNS name under an allowed domain. IP literals and
+    look-alikes (qq.com.evil.net, evilqq.com) are refused."""
+    host = (host or "").strip().lower().rstrip(".")
+    if len(host) > 253 or not _HOST_RE.match(host):
+        return False
+    extra = tuple(s.strip().lower().lstrip(".") for s in
+                  os.environ.get("ILINK_HOST_ALLOW", "").split(",") if s.strip())
+    return any(host == suf or host.endswith("." + suf)
+               for suf in API_HOST_SUFFIXES + extra)
+
+
+def _clean_api_origin(raw):
+    """`https://host` for an acceptable API origin, else None."""
+    try:
+        parts = urllib.parse.urlsplit(str(raw).strip())
+        host, port = (parts.hostname or "").lower(), parts.port
+    except (ValueError, TypeError):
+        return None
+    if (parts.scheme != "https" or parts.username is not None
+            or parts.password is not None or parts.query or parts.fragment
+            or parts.path not in ("", "/") or port not in (None, 443)
+            or not _host_allowed(host)):
+        return None
+    return f"https://{host}"
+
+
+_SESSION_BASEURL_CACHE = (None, None)  # ((path, mtime_ns, size), origin)
+
+
+def _session_baseurl():
+    """The saved, validated login baseurl (cached on the file's stat)."""
+    global _SESSION_BASEURL_CACHE
+    try:
+        st = os.stat(SESSION_FILE)
+    except OSError:
+        return None
+    sig = (SESSION_FILE, st.st_mtime_ns, st.st_size)
+    if _SESSION_BASEURL_CACHE[0] == sig:
+        return _SESSION_BASEURL_CACHE[1]
+    origin = None
+    try:
+        with open(SESSION_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("baseurl"):
+            origin = _clean_api_origin(data["baseurl"])
+    except Exception:
+        origin = None
+    _SESSION_BASEURL_CACHE = (sig, origin)
+    return origin
+
+
+def _api_base_url():
+    """The origin API calls go to (see "API origin")."""
+    if BASE_URL != DEFAULT_BASE_URL:  # ILINK_BASE_URL set, or a test's mock
+        return BASE_URL
+    if os.environ.get("ILINK_USE_SESSION_BASEURL", "1").strip() == "0":
+        return BASE_URL
+    return _session_baseurl() or BASE_URL
+
+
+def api(method, path, body=None, token=None, timeout=40, base_url=None):
+    if base_url is None:
+        base_url = (BASE_URL if path.startswith(_LOGIN_PATH_PREFIXES)
+                    else _api_base_url())
+    url = f"{base_url}/{path}"
     data = json.dumps(body).encode() if body is not None else None
     hdrs = headers(token)
     try:
@@ -4330,8 +4607,25 @@ def save_session(s):
 
 
 def _fetch_qrcode():
-    """Fetch a fresh QR code. Returns the raw get_bot_qrcode response."""
-    return api("GET", "ilink/bot/get_bot_qrcode?bot_type=3")
+    """Fetch a fresh QR code. Returns the raw get_bot_qrcode response.
+
+    The official client POSTs {"local_token_list": [...]} (bot tokens it
+    already holds; an empty list is valid and is what a first login sends —
+    the bridge sends none, so the server never mistakes a re-login for an
+    account that is already bound). The bridge used to GET the endpoint
+    with no body. POST is tried first; an HTTP error status or an answer
+    without a qrcode falls back to the old GET, which is known to work, so
+    a gateway that only knows one of the two still logs in. Transport
+    failures are not retried here (the second attempt would wait out the
+    same dead network)."""
+    path = "ilink/bot/get_bot_qrcode?bot_type=3"
+    try:
+        data = api("POST", path, {"local_token_list": []})
+    except urllib.error.HTTPError:
+        data = None
+    if isinstance(data, dict) and data.get("qrcode"):
+        return data
+    return api("GET", path)
 
 
 def _print_qrcode(data):
@@ -4399,7 +4693,167 @@ def _save_login_session(st):
     s["bot_token"] = st["bot_token"]
     s["baseurl"] = st.get("baseurl", "")
     s["login_at"] = int(time.time())
+    # Who this login belongs to — official fields of the confirmed response:
+    # the bot's id and the id of the person who scanned the QR code. Neither
+    # is a secret; `health` compares the scanner with the bound owner.
+    for key in ("ilink_bot_id", "ilink_user_id"):
+        val = st.get(key)
+        if isinstance(val, str) and val:
+            s[key] = val
+        else:
+            s.pop(key, None)
     save_session(s)
+
+
+def _login_finish(st):
+    """Persist a successful login. A response that says 'logged in' but
+    carries no token used to crash the command with a KeyError; it is a
+    plain failure now."""
+    token = st.get("bot_token")
+    if not isinstance(token, str) or not token.strip():
+        print("LOGIN_FAILED:no_token")
+        return 1
+    _save_login_session(st)
+    print("LOGIN_OK")
+    return 0
+
+
+# --- Login PIN ---------------------------------------------------------------
+# After the scan the server may ask for digits that the phone shows (a status
+# containing `need_verifycode`; the official client prompts on its terminal).
+# The bridge is usually driven by an agent with no terminal, so the digits can
+# also arrive through a file: `ilink.py login-pin <digits>` queues them, the
+# waiting `login` consumes them. The PIN is a one-time credential: the file is
+# written 0600, consumed on first read, ignored when older than ten minutes,
+# and never printed.
+LOGIN_PIN_FILE_NAME = "login_pin.json"
+LOGIN_PIN_MAX_AGE_SECS = 600
+_PIN_RE = re.compile(r"[0-9]{3,12}")
+
+
+def _login_pin_path():
+    return os.path.join(BRIDGE, LOGIN_PIN_FILE_NAME)
+
+
+def _normalize_pin(raw):
+    """The digits of `raw` (spaces and hyphens dropped), or "" when it is not
+    3-12 digits — nothing else is ever sent to the server."""
+    s = re.sub(r"[\s\-]", "", raw) if isinstance(raw, str) else ""
+    return s if _PIN_RE.fullmatch(s) else ""
+
+
+def cmd_login_pin(raw):
+    """Queue the digits shown on the phone for a waiting `login`."""
+    pin = _normalize_pin(raw)
+    if not pin:
+        print("LOGIN_PIN_INVALID: expected the 3-12 digits the phone shows")
+        return 2
+    try:
+        os.makedirs(BRIDGE, exist_ok=True)
+        _atomic_write(_login_pin_path(),
+                      _json_writer({"pin": pin, "at": time.time()}))
+    except OSError as e:
+        print(f"LOGIN_PIN_FAILED:{type(e).__name__}")
+        return 1
+    print("LOGIN_PIN_QUEUED")
+    return 0
+
+
+def _take_login_pin():
+    """Consume the queued PIN: the digits, or None when there is none, it is
+    stale or unreadable. The file is claimed with an atomic rename first, so
+    two readers can never both use it and a late write is never lost."""
+    path = _login_pin_path()
+    claim = f"{path}.claim-{os.getpid()}"
+    try:
+        os.replace(path, claim)
+    except OSError:  # includes FileNotFoundError
+        return None
+    try:
+        with open(claim, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = None
+    finally:
+        try:
+            os.remove(claim)
+        except OSError:
+            pass
+    if not isinstance(data, dict):
+        return None
+    try:
+        age = time.time() - float(data.get("at", 0))
+    except (TypeError, ValueError):
+        return None
+    if age > LOGIN_PIN_MAX_AGE_SECS or age < -60:
+        return None
+    return _normalize_pin(data.get("pin")) or None
+
+
+def _stdin_line(timeout):
+    """One line typed on the terminal, "" at EOF (or when stdin is unusable),
+    or None when nothing arrived within `timeout` seconds. The wait is a
+    select() so the caller can keep looking at the PIN file meanwhile: an
+    agent that runs `login` under a pseudo-terminal has a TTY on stdin but
+    nobody typing, and a blocking readline() would never notice the digits
+    it queues with `login-pin`. Where stdin cannot be polled (no file
+    descriptor, a Windows console) the read simply blocks."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], max(0.0, timeout))
+    except (OSError, ValueError, TypeError):
+        ready = [sys.stdin]
+    if not ready:
+        return None
+    try:
+        return sys.stdin.readline()
+    except Exception:
+        return ""
+
+
+def _login_wait_pin(deadline, wrong):
+    """Collect the digits for a `need_verifycode` status: the PIN file, and —
+    on an interactive terminal — a typed line, like the official client.
+    Returns the digits, or None when `deadline` (monotonic) passes first."""
+    print("LOGIN_PIN_WRONG: the digits did not match; send the ones the phone "
+          "shows now (`ilink.py login-pin <digits>`)" if wrong else
+          "LOGIN_PIN_REQUIRED: send the digits shown on the phone with "
+          "`ilink.py login-pin <digits>`", flush=True)
+    try:
+        interactive = sys.stdin.isatty()
+    except Exception:
+        interactive = False
+    while True:
+        pin = _take_login_pin()
+        if pin:
+            return pin
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        if interactive:
+            line = _stdin_line(min(0.5, remaining))
+            if line is None:  # nothing typed yet: look at the PIN file again
+                continue
+            pin = _normalize_pin(line)
+            if pin:
+                return pin
+            if line == "":  # EOF: nobody is typing; the file is all there is
+                interactive = False
+            elif line.strip():
+                print("LOGIN_PIN_INVALID: digits only", flush=True)
+            continue
+        time.sleep(min(1.0, remaining))
+
+
+def _login_redirect_origin(host):
+    """`https://host` for a scaned_but_redirect `redirect_host` that is a bare
+    DNS name under an allowed domain (see "API origin"), else None. The QR
+    code id is sent to this host, so the server's word alone is not enough."""
+    if not isinstance(host, str):
+        return None
+    host = host.strip().lower()
+    if not re.fullmatch(r"[a-z0-9.\-]+", host) or not _host_allowed(host):
+        return None
+    return f"https://{host}"
 
 
 def _redact_login_redirect(redirect):
@@ -4447,27 +4901,35 @@ def _follow_login_redirect(redirect):
 
 
 def cmd_login(qrcode, wait_secs=300):
-    """Wait for a QR scan to confirm. Beyond the old confirmed /
-    expired / canceled / timeout handling, this also covers the
-    branches the old loop could only time out or fail on (none of
-    them has ever triggered in production, so all of this is
-    defensive — the confirmed path is unchanged):
-    - expired: auto-refresh the QR code (max 3 refreshes) and keep
-      waiting instead of failing outright;
-    - binded / binded_redirect: the account is already bound; with a
-      bot_token present this is a success, not a failure;
-    - redirect / redirect_url: follow it once per round, and accept a
-      confirmed result from the followed response;
-    - need_verify / verify_url: print the verification URL for the
-      operator to complete in WeChat and keep polling; when the server
-      explicitly asks for a typed code, read one line from stdin and
-      resubmit it with the next status poll (best-effort: a server
-      that ignores the parameter just keeps polling as before)."""
+    """Wait for a QR scan to confirm.
+
+    Statuses of the official client (docs/protocol.md, "Poll bind status
+    and the PIN"):
+    - wait / scaned: keep polling;
+    - confirmed: save bot_token, baseurl, ilink_bot_id, ilink_user_id;
+    - expired / verify_code_blocked: refresh the QR code (max 3 refreshes,
+      the original deadline is kept) and keep waiting;
+    - need_verifycode (any status containing it): the phone shows digits;
+      they are collected from the PIN file (`ilink.py login-pin <digits>`)
+      or, on a terminal, typed — and ride on the next poll as verify_code.
+      The same status again means the digits were wrong; `scaned` means
+      they were accepted;
+    - scaned_but_redirect: the account is served from another host;
+      later polls go to https://<redirect_host> (allowlisted, see
+      "API origin") — without this the original host never answers
+      "confirmed" for such an account;
+    - binded_redirect: the account is already bound to this bridge; no new
+      credentials are issued, the saved session stays valid.
+    Older, defensive branches (none ever seen in production) are kept as
+    they were: binded, redirect / redirect_url, need_verify / verify_url,
+    canceled. The confirmed path is unchanged."""
     deadline = time.monotonic() + wait_secs  # a duration: not the wall clock
     refreshes = 0
-    verify_code = None
+    verify_code = None   # digits riding on the status polls
+    poll_base = None     # scaned_but_redirect: the origin the polls go to
     from urllib.parse import quote
     while time.monotonic() < deadline:
+        carried = verify_code  # what this request carries
         try:
             # L-01: qrcode / verify_code come from the server and
             # are spliced into a query string — quote them so a
@@ -4476,24 +4938,59 @@ def cmd_login(qrcode, wait_secs=300):
                    f"{quote(qrcode, safe='')}")
             if verify_code:
                 url += f"&verify_code={quote(verify_code, safe='')}"
-            st = api("GET", url, timeout=35)
+            if poll_base:
+                st = api("GET", url, timeout=35, base_url=poll_base)
+            else:
+                st = api("GET", url, timeout=35)
         except Exception as e:
             print(f"STATUS_ERROR:{e}", flush=True)
             time.sleep(3)
             continue
+        if not isinstance(st, dict):
+            print("STATUS_ERROR:unexpected response (not an object)",
+                  flush=True)
+            time.sleep(3)
+            continue
         status = st.get("status")
         print(f"SCAN_STATUS:{status}", flush=True)
+        if carried and status in ("scaned", "confirmed"):
+            print("LOGIN_PIN_ACCEPTED", flush=True)
+            verify_code = None
         if status == "confirmed":
-            _save_login_session(st)
-            print("LOGIN_OK")
-            return 0
-        if status == "binded" or st.get("binded_redirect"):
+            return _login_finish(st)
+        if status in ("binded", "binded_redirect") or st.get("binded_redirect"):
             if st.get("bot_token"):
-                _save_login_session(st)
-                print("LOGIN_OK")
+                return _login_finish(st)
+            if status == "binded_redirect" and load_session().get("bot_token"):
+                # Official: this bot is already bound to this installation;
+                # no credentials are issued and the saved ones stay valid.
+                print("LOGIN_ALREADY_BOUND")
                 return 0
             print("LOGIN_FAILED:binded_no_token")
             return 1
+        if isinstance(status, str) and "need_verifycode" in status:
+            verify_code = None
+            pin = _login_wait_pin(deadline, wrong=bool(carried))
+            if not pin:
+                break  # the deadline passed while waiting for the digits
+            verify_code = pin
+            continue  # poll again at once: the phone is waiting
+        if status == "scaned_but_redirect":
+            host = st.get("redirect_host")
+            if isinstance(host, str) and host.strip():
+                origin = _login_redirect_origin(host)
+                if origin:
+                    if origin != poll_base:
+                        poll_base = origin
+                        print(f"LOGIN_REDIRECT_HOST:{origin[len('https://'):]}",
+                              flush=True)
+                else:
+                    shown = re.sub(r"[^A-Za-z0-9.\-:_]", "?", host)[:80]
+                    print(f"LOGIN_REDIRECT_REFUSED:{shown} (allowed: *.qq.com, "
+                          "*.wechat.com; ILINK_HOST_ALLOW adds more)",
+                          flush=True)
+            time.sleep(1)
+            continue
         redirect = st.get("redirect") or st.get("redirect_url")
         if redirect:
             print(f"LOGIN_REDIRECT:{_redact_login_redirect(redirect)}",
@@ -4502,9 +4999,7 @@ def cmd_login(qrcode, wait_secs=300):
             if (isinstance(followed, dict)
                     and followed.get("status") == "confirmed"
                     and followed.get("bot_token")):
-                _save_login_session(followed)
-                print("LOGIN_OK")
-                return 0
+                return _login_finish(followed)
             time.sleep(2)
             continue
         if (status in ("need_verify", "verify", "verify_code")
@@ -4521,9 +5016,14 @@ def cmd_login(qrcode, wait_secs=300):
                 verify_code = code or None
             time.sleep(2)
             continue
-        if status == "expired":
+        if status in ("expired", "verify_code_blocked"):
+            if status == "verify_code_blocked":
+                print("LOGIN_PIN_BLOCKED: too many wrong digits", flush=True)
+            verify_code = None
+            poll_base = None  # a fresh QR code starts at the fixed host
             if refreshes >= 3:
-                print("LOGIN_FAILED:expired")
+                print("LOGIN_FAILED:" + ("expired" if status == "expired"
+                                         else "verify_code_blocked"))
                 return 1
             refreshes += 1
             try:
@@ -4540,7 +5040,7 @@ def cmd_login(qrcode, wait_secs=300):
         if status == "canceled":
             print(f"LOGIN_FAILED:{status}")
             return 1
-        time.sleep(2)
+        time.sleep(1)
     print("LOGIN_TIMEOUT")
     return 1
 
@@ -4730,16 +5230,30 @@ def _poll_round():
         _daemon_interruptible = True  # the daemon's stop signal may cut this wait
         try:
             data = api("POST", "ilink/bot/getupdates",
-                       {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
-                       token=token, timeout=40)
+                       {"get_updates_buf": buf, "base_info": _base_info()},
+                       token=token, timeout=_longpoll_timeout())
         finally:
             _daemon_interruptible = False
     except Exception as e:
-        return "poll_error", {"error": str(e)}
+        return "poll_error", {"error": describe_transport_error(e)}
     if not isinstance(data, dict):
         return "poll_error", {"error": "unexpected response (not an object)"}
-    if data.get("code") == -14:
+    if is_stale_response(data):
         return _token_stale_report(), None
+    _note_longpoll_hint(data)
+    server_err = api_error_code(data)
+    if server_err and not (isinstance(data.get("msgs"), list)
+                           and data["msgs"]):
+        # The server answered with an error and nothing to deliver. It used
+        # to pass for an empty poll — and the daemon, which re-polls an "ok"
+        # round at once, would hammer a server that is refusing it. As an
+        # error it backs off (1 s doubling to 30 s) and, when it persists,
+        # reaches the hook's poll_failing alert. A response that carries
+        # messages is always processed: delivery never hinges on an odd
+        # code next to it.
+        return "poll_error", {"error": f"server error {server_err}"
+                              + (f": {str(data.get('errmsg'))[:120]}"
+                                 if data.get("errmsg") else "")}
     if data.get("code", 0) == 0:
         _clear_token_stale()
     new_buf = data.get("get_updates_buf")
@@ -5059,7 +5573,7 @@ def _send_raw(to_user_id, context_token, text, token, client_id=None):
             "message_state": 2,
             "item_list": [{"type": 1, "text_item": {"text": text}}],
         },
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     if context_token:
         body["msg"]["context_token"] = context_token
@@ -6089,10 +6603,10 @@ def _classify_send_response(data, require_message_id=False):
     an application failure, never crash the caller."""
     if not isinstance(data, dict):
         return "app_error"
-    code = data.get("code", 0)
-    if code == -14:
+    if is_stale_response(data):
+        # -14 in code, ret or errcode (see "API error codes").
         return "token_expired"
-    if code != 0:
+    if data.get("code", 0) != 0:
         return "app_error"
     if require_message_id and not data.get("message_id"):
         return "app_error"
@@ -6370,7 +6884,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             "message_state": 2,
             "item_list": [{"type": 1, "text_item": {"text": text}}],
         },
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     if context_token:
         # L15: align with _send_raw, which only sends a truthy
@@ -6424,6 +6938,13 @@ def cmd_send(to_user_id, context_token, text, key=None):
     return 0
 
 
+# getconfig / sendtyping are decorative calls; the official client gives them
+# 10 s (the other API calls get 15 s). The bridge used 20 s, which kept a
+# hook-mode `typing` command, and a daemon stop waiting for an in-flight one,
+# twice as long as necessary on a stalled endpoint.
+TYPING_API_TIMEOUT_SECS = 10
+
+
 def _typing_ticket(to_user_id, token, force=False):
     """取（或刷新）某用户的 typing_ticket，缓存在 contacts 里（TTL 9 分钟）。
     The cached read and the merge are each one locked unit; the
@@ -6442,8 +6963,8 @@ def _typing_ticket(to_user_id, token, force=False):
         return None
     data = api("POST", "ilink/bot/getconfig",
                {"ilink_user_id": to_user_id, "context_token": ctx,
-                "base_info": {"channel_version": CHANNEL_VERSION}},
-               token=token, timeout=20)
+                "base_info": _base_info()},
+               token=token, timeout=TYPING_API_TIMEOUT_SECS)
     ticket = data.get("typing_ticket")
     if ticket:
         _contacts_merge({to_user_id: {"typing_ticket": ticket,
@@ -6471,8 +6992,8 @@ def _do_typing(to_user_id, status_word):
         data = api("POST", "ilink/bot/sendtyping",
                    {"ilink_user_id": to_user_id, "typing_ticket": ticket,
                     "status": status,
-                    "base_info": {"channel_version": CHANNEL_VERSION}},
-                   token=token, timeout=20)
+                    "base_info": _base_info()},
+                   token=token, timeout=TYPING_API_TIMEOUT_SECS)
         if data.get("ret", 0) != 0:
             # ticket 可能已失效，强制刷新后重试一次；刷新仍无票据时
             # 直接报错，不要发一次必然失败的请求。
@@ -6482,8 +7003,8 @@ def _do_typing(to_user_id, status_word):
             data = api("POST", "ilink/bot/sendtyping",
                        {"ilink_user_id": to_user_id, "typing_ticket": ticket,
                         "status": status,
-                        "base_info": {"channel_version": CHANNEL_VERSION}},
-                       token=token, timeout=20)
+                        "base_info": _base_info()},
+                       token=token, timeout=TYPING_API_TIMEOUT_SECS)
             if data.get("ret", 0) != 0:
                 return False, f"TYPING_FAILED:{str(data)[:200]}"
     except Exception as e:
@@ -7430,7 +7951,7 @@ def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
             "message_state": 2,
             "item_list": [item],
         },
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     if context_token:
         body["msg"]["context_token"] = context_token
@@ -7495,7 +8016,7 @@ def _upload_media(to_user_id, data, media_type, token):
         "filesize": len(ciphertext),
         "aeskey": aeskey_hex,
         "no_need_thumb": True,
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     # M-35: one retry with backoff on transient upload failures
     # (timeout / connection error / 5xx). The key, filekey and
@@ -7998,11 +8519,11 @@ def cmd_health(offline=False):
             try:
                 data = api("POST", "ilink/bot/getconfig",
                            {"ilink_user_id": owner, "context_token": ctx,
-                            "base_info": {"channel_version": CHANNEL_VERSION}},
+                            "base_info": _base_info()},
                            token=token, timeout=12)
                 if data.get("typing_ticket"):
                     lines.append("probe: token valid (getconfig OK)")
-                elif data.get("code") == -14:
+                elif is_stale_response(data):
                     problems.append("token expired (getconfig code -14), re-scan needed")
                 else:
                     warnings.append(f"probe result unclear: {str(data)[:80]}")
@@ -8271,14 +8792,14 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
             try:
                 data = api("POST", "ilink/bot/getconfig",
                            {"ilink_user_id": target, "context_token": ctx,
-                            "base_info": {"channel_version": CHANNEL_VERSION}},
+                            "base_info": _base_info()},
                            token=token, timeout=12)
             except Exception as e:
                 _check("login", "FAIL", f"probe failed: {type(e).__name__}")
             else:
                 if data.get("typing_ticket"):
                     _check("login", "PASS", "getconfig OK")
-                elif data.get("code") == -14:
+                elif is_stale_response(data):
                     _check("login", "FAIL", "token expired (getconfig code -14)")
                 else:
                     _check("login", "FAIL", f"probe unclear: {str(data)[:80]}")
@@ -9247,6 +9768,10 @@ def main(argv):
         else:
             wait = 300
         return cmd_login(argv[2], wait)
+    if cmd == "login-pin":
+        if not _need(argv, 3, "ilink.py login-pin <digits>"):
+            return 2
+        return cmd_login_pin(" ".join(argv[2:]))  # tolerates "123 456"
     if cmd == "bind":
         args = [a for a in argv[2:] if a != "--force"]
         if args:
