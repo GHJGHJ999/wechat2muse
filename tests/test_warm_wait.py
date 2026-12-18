@@ -78,6 +78,125 @@ class WarmWaitTest(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "TOTAL_CAP")
         self.assertIsNone(self.marker())
 
+    # -- release 1.5: a follow-up is noticed in a fraction of a second -------
+    def land(self, msgs=1, name="ilink-pending.json"):
+        """Land a batch the way the bridge does: temp file + rename, so the
+        waiter can never see half of it."""
+        path = os.path.join(self.state, name)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"msgs": [{"message_id": i} for i in range(msgs)]}, f)
+        os.replace(tmp, path)
+
+    def test_default_poll_notices_a_follow_up_quickly(self):
+        # The default used to be 5 s: a message landing just after a look
+        # waited almost that long for the warm worker to see it.
+        env = dict(self.env, ILINK_WARM_IDLE="30")
+        env.pop("ILINK_WARM_POLL")
+        proc = subprocess.Popen(["bash", HELPER], env=env,
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.kill)
+        time.sleep(0.7)          # well past the first look
+        t0 = time.monotonic()
+        self.land()
+        out, _ = proc.communicate(timeout=15)
+        latency = time.monotonic() - t0
+        self.assertEqual(out.strip(), "NEW_MESSAGES")
+        self.assertLess(latency, 1.5, f"noticed after {latency:.2f}s")
+
+    def test_a_batch_already_waiting_is_reported_at_once(self):
+        self.land(msgs=2)
+        t0 = time.monotonic()
+        r = self.run_helper(timeout=10)
+        self.assertEqual(r.stdout.strip(), "NEW_MESSAGES")
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIsNotNone(self.marker(), "the marker stays, see the script")
+
+    def test_heartbeat_is_not_rewritten_every_look(self):
+        env = dict(self.env, ILINK_WARM_POLL="0.05", ILINK_WARM_HEARTBEAT="1",
+                   ILINK_WARM_IDLE="3")
+        proc = subprocess.Popen(["bash", HELPER], env=env,
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.kill)
+        marker = os.path.join(self.state, "ilink-warm.json")
+        mtimes, first = set(), None
+        end = time.monotonic() + 2.6
+        while time.monotonic() < end:
+            try:
+                mtimes.add(os.stat(marker).st_mtime_ns)
+                if first is None:
+                    first = self.marker()
+            except OSError:
+                pass
+            time.sleep(0.02)
+        out, _ = proc.communicate(timeout=10)
+        self.assertEqual(out.strip(), "IDLE_TIMEOUT")
+        # One write at the start and about one a second after that: not the
+        # ~50 a look-per-tick rewrite would make in the same time.
+        self.assertGreaterEqual(len(mtimes), 2, mtimes)
+        self.assertLessEqual(len(mtimes), 5, mtimes)
+        self.assertEqual(sorted(first), ["activity", "heartbeat", "since", "until"])
+        self.assertTrue(all(isinstance(v, int) for v in first.values()))
+
+    def test_a_pending_file_without_messages_is_not_parsed_every_look(self):
+        # A counting jq in front of the real one.
+        real_jq = shutil.which("jq")
+        bindir = os.path.join(self.state, "bin")
+        os.makedirs(bindir)
+        counter = os.path.join(self.state, "jq-calls")
+        wrapper = os.path.join(bindir, "jq")
+        with open(wrapper, "w") as f:
+            f.write("#!/bin/sh\n"
+                    'case "$*" in *\'.msgs[]?\'*) echo x >> "$JQ_COUNT_FILE";; esac\n'
+                    f'exec "{real_jq}" "$@"\n')
+        os.chmod(wrapper, 0o755)
+        with open(os.path.join(self.state, "ilink-pending.json"), "w") as f:
+            f.write("{}")
+        env = dict(self.env, ILINK_WARM_POLL="0.05", ILINK_WARM_IDLE="3",
+                   JQ_COUNT_FILE=counter,
+                   PATH=bindir + os.pathsep + self.env.get("PATH", ""))
+        r = subprocess.run(["bash", HELPER], env=env, capture_output=True,
+                           text=True, timeout=15)
+        self.assertEqual(r.stdout.strip(), "IDLE_TIMEOUT")
+        with open(counter) as f:
+            calls = len(f.read().split())
+        self.assertGreaterEqual(calls, 1)
+        self.assertLessEqual(calls, 6, f"{calls} parses in ~3 s")
+
+    def run_together(self, overrides):
+        """Run the helper once per env override, all at the same time, each
+        in a state directory of its own. Returns [(override, out, err)]."""
+        procs = []
+        for extra in overrides:
+            state = tempfile.mkdtemp(prefix="ilink-warm-")
+            self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+            env = dict(self.env, ILINK_HOOK_STATE_DIR=state, **extra)
+            procs.append((extra, subprocess.Popen(
+                ["bash", HELPER], env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True)))
+        results = []
+        for extra, proc in procs:
+            self.addCleanup(proc.kill)
+            out, err = proc.communicate(timeout=20)
+            results.append((extra, out, err))
+        return results
+
+    def test_unusable_poll_values_fall_back_to_the_default(self):
+        bad = ("abc", "0", "0.0", "-1", "1.2.3", "", ".", "1e3")
+        for extra, out, err in self.run_together(
+                [{"ILINK_WARM_POLL": b, "ILINK_WARM_IDLE": "1"} for b in bad]):
+            with self.subTest(poll=extra["ILINK_WARM_POLL"]):
+                self.assertEqual(out.strip(), "IDLE_TIMEOUT")
+                self.assertEqual(err, "")
+
+    def test_unusable_heartbeat_values_fall_back_to_the_default(self):
+        bad = ("abc", "0", "-3", "", "2.5", "999")
+        for extra, out, err in self.run_together(
+                [{"ILINK_WARM_HEARTBEAT": b, "ILINK_WARM_IDLE": "1"} for b in bad]):
+            with self.subTest(heartbeat=extra["ILINK_WARM_HEARTBEAT"]):
+                self.assertEqual(out.strip(), "IDLE_TIMEOUT")
+                self.assertEqual(err, "")
+
 
 if __name__ == "__main__":
     unittest.main()

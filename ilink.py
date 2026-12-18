@@ -18,6 +18,7 @@ Usage:
                                # keeps wake/alert/self-check (see AGENTS.md).
                                # --once runs a single round (smoke tests).
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
+  ilink.py reply <to> --key <id> [-|<text>...]  # one answer, several bubbles, ONE process (stdin: bubbles split by a `<<<bubble>>>` line, `<<<image:PATH>>>` for media); checks the queue, stops typing
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
   ilink.py warm-typing  # refresh cached typing tickets (no indicator shown)
@@ -6938,6 +6939,328 @@ def cmd_send(to_user_id, context_token, text, key=None):
     return 0
 
 
+# --- reply: one composed answer, several bubbles, one process -----------------
+# Answering a batch used to be one `ilink.py send` process per bubble, a
+# `typing stop` process after the last, and the "did newer messages arrive while
+# I was composing" check done by the worker between its own tool calls. Every
+# process pays interpreter start-up and a fresh TLS connection before the first
+# byte moves. `reply` is the same sequence in ONE process: the bubbles share the
+# keep-alive connection, typing is stopped at the end, and the queue is checked
+# by the command itself, right before the first bubble leaves, so the window in
+# which a message can slip in unseen is microseconds instead of a model turn.
+#
+# It adds no new way to send: every bubble goes through cmd_send /
+# cmd_send_media, so the ledger, the intent-before-network rule, the audit log
+# and the same-client_id retry apply unchanged. Keys follow the standing
+# contract (`<message_id>` for one bubble, `<message_id>-1`, `-2`, ... for
+# several), so a retry — of the whole reply, after any crash — is safe: bubbles
+# already delivered answer SEND_ALREADY_SENT and the rest go out.
+REPLY_SEPARATOR = "<<<bubble>>>"
+REPLY_MAX_BUBBLES = 10
+_REPLY_MEDIA_RE = re.compile(r"^\s*<<<(image|file|video):(.+?)>>>\s*$")
+_REPLY_MEDIA_TYPES = {"image": 2, "file": 4, "video": 5}
+_REPLY_OK_MARKERS = ("SEND_OK", "SEND_ALREADY_SENT")
+
+
+def _parse_reply_text(raw):
+    """Bubbles of a text-mode reply: [("text", str) | ("image"|"file"|"video",
+    path)]. A line that is exactly `<<<bubble>>>` ends a bubble; a line that is
+    exactly `<<<image:PATH>>>` (or file / video) is a media bubble and ends the
+    text before it. Blank bubbles are dropped."""
+    bubbles, lines = [], []
+
+    def flush():
+        text = "\n".join(lines).strip("\n")
+        if text.strip():
+            bubbles.append(("text", text))
+        del lines[:]
+    for line in raw.splitlines():
+        if line.strip() == REPLY_SEPARATOR:
+            flush()
+            continue
+        m = _REPLY_MEDIA_RE.match(line)
+        if m:
+            flush()
+            bubbles.append((m.group(1), m.group(2).strip()))
+            continue
+        lines.append(line)
+    flush()
+    return bubbles
+
+
+def _parse_reply_json(raw):
+    """Bubbles of a --json reply: an array of strings and/or one-key objects
+    {"text"|"image"|"file"|"video": value}. Raises ValueError on anything else."""
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise ValueError("expected a JSON array of bubbles")
+    bubbles = []
+    for i, item in enumerate(data, 1):
+        if isinstance(item, str):
+            kind, val = "text", item
+        elif isinstance(item, dict) and len(item) == 1:
+            kind, val = next(iter(item.items()))
+            if kind not in ("text", "image", "file", "video") or not isinstance(val, str):
+                raise ValueError(f"bubble {i}: use a string, or an object with one of "
+                                 "text/image/file/video and a string value")
+        else:
+            raise ValueError(f"bubble {i}: use a string, or an object with one of "
+                             "text/image/file/video and a string value")
+        if kind == "text":
+            if val.strip():
+                bubbles.append(("text", val))
+        elif val.strip():
+            bubbles.append((kind, val.strip()))
+        else:
+            raise ValueError(f"bubble {i}: empty {kind} path")
+    return bubbles
+
+
+def _pending_msgs_readonly(state_dir):
+    """Messages waiting in ilink-pending.json: a count (a missing or empty
+    file is 0), or None when the file cannot be read as a queue. Unlike
+    _daemon_queue_count this never moves a damaged file aside — a send path
+    must not repair the hook's queue as a side effect."""
+    path = os.path.join(state_dir, "ilink-pending.json")
+    try:
+        if os.path.getsize(path) == 0:
+            return 0
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("msgs"), list):
+        return len(data["msgs"])
+    return None
+
+
+def _touch_processing_lease():
+    """Renew the claim on the batch being answered (the hook recycles a claim
+    whose timestamp is over ten minutes old); best effort."""
+    try:
+        os.utime(os.path.join(_hook_state_dir(), "ilink-processing.json"), None)
+    except OSError:
+        pass
+
+
+def _capture_stdout(fn, *args, **kwargs):
+    """(return value, text printed) of a command function."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = fn(*args, **kwargs)
+    return rc, buf.getvalue()
+
+
+def cmd_reply(to_user_id, texts, key, ctx=None, as_json=False, guard=True,
+              typing_stop=True):
+    """Send one composed reply as one or more bubbles from a single process.
+
+    `texts` are the positional bubbles; empty or a lone "-" reads them from
+    stdin (text mode: bubbles separated by a line `<<<bubble>>>`, media as a
+    line `<<<image:PATH>>>`; --json: an array). Exit codes: 0 delivered, 1
+    failed or refused, 2 bad input (or TOKEN_EXPIRED, as for send), 3
+    TOKEN_STALE (as for send), 4 newer messages are waiting in the queue
+    (re-compose, or pass --no-guard on the last round) — the REPLY_* / SEND_*
+    marker lines say which. Recipient must be an allowlisted owner: a reply
+    answers a message that was queued for an owner, so this is code-enforced
+    here even though send/proactive trust their local caller."""
+    s = load_session()
+    token = s.get("bot_token")
+    if not token:
+        print("NO_TOKEN")
+        return 1
+    try:
+        owners = load_owner_ids()
+    except OwnerConfigError as e:
+        print(f"OWNER_CONFIG_ERROR:{e}")
+        return 1
+    if to_user_id not in owners:
+        print("REPLY_NOT_OWNER: reply only answers an allowlisted owner account "
+              "(use `send` or `proactive` for anyone else)")
+        return 1
+    if not texts or texts == ["-"]:
+        raw = _read_stdin_text()
+        try:
+            bubbles = _parse_reply_json(raw) if as_json else _parse_reply_text(raw)
+        except ValueError as e:
+            print(f"REPLY_BAD_INPUT:{e}")
+            return 2
+    elif as_json:
+        print("REPLY_BAD_INPUT: --json reads the bubbles from stdin")
+        return 2
+    else:
+        bubbles = [b for t in texts for b in _parse_reply_text(t)]
+    n = len(bubbles)
+    if n == 0:
+        print("REPLY_EMPTY: nothing to send")
+        return 1
+    if n > REPLY_MAX_BUBBLES:
+        print(f"REPLY_TOO_MANY:{n} bubbles (at most {REPLY_MAX_BUBBLES}); "
+              "merge some of them")
+        return 2
+    # Refuse the whole reply up front: a bad last bubble must not leave the
+    # first ones already delivered.
+    for i, (kind, val) in enumerate(bubbles, 1):
+        if kind == "text":
+            err = _validate_send_text(val)
+            if err:
+                _audit_send("reply", to_user_id, None, "refused", error=err)
+                print(f"REPLY_REFUSED:{err}:{i}/{n}")
+                return 1
+        elif not os.path.isfile(val):
+            _audit_send("reply", to_user_id, None, "refused", error="media_missing")
+            print(f"REPLY_MEDIA_MISSING:{i}/{n}:{os.path.basename(val)}")
+            return 1
+    if guard:
+        waiting = _pending_msgs_readonly(_hook_state_dir())
+        if waiting:
+            print(f"REPLY_STALE:{waiting} newer message(s) are waiting in the "
+                  "queue; merge them and compose again (--no-guard sends "
+                  "anyway, for the last round)")
+            return 4
+    if not ctx:
+        ctx = (load_contacts().get(to_user_id) or {}).get("context_token")
+    if not ctx:
+        print("NO_CONTEXT_TOKEN")
+        return 1
+    for i, (kind, val) in enumerate(bubbles, 1):
+        bubble_key = key if n == 1 else f"{key}-{i}"
+        _touch_processing_lease()
+        if kind == "text":
+            rc, out = _capture_stdout(cmd_send, to_user_id, ctx, val,
+                                      key=bubble_key)
+        else:
+            rc, out = _capture_stdout(cmd_send_media, to_user_id, ctx, val,
+                                      _REPLY_MEDIA_TYPES[kind], key=bubble_key)
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        marker = lines[0] if lines else f"rc={rc}"
+        print(f"REPLY_BUBBLE:{i}/{n}:{marker[:240]}", flush=True)
+        if rc != 0 or marker not in _REPLY_OK_MARKERS:
+            for ln in lines[1:6]:
+                print(ln[:240])
+            print(f"REPLY_FAILED:{i}/{n}")
+            return rc if rc else 1
+    _touch_processing_lease()
+    if typing_stop:
+        try:
+            _do_typing(to_user_id, "stop")  # decorative; never fails the reply
+        except Exception:  # noqa: BLE001
+            pass
+    print(f"REPLY_OK:{n}")
+    return 0
+
+
+# --- typing keepalive: the indicator stays lit while Muse works ---------------
+# One sendtyping(status=1) makes WeChat show "typing..." for a short while; the
+# official client repeats it every few seconds for as long as its agent is
+# working. The bridge lit it once, when a batch landed, so any answer that took
+# more than a moment left the user looking at a chat that seemed dead.
+#
+# The bridge keeps one small record of whom it is showing the indicator to
+# (TYPING_SESSION_FILE: who, and since when). `start` writes it and `stop`
+# removes it — both inside _do_typing, so the daemon's own start at landing, the
+# `typing` command and `reply` all keep it in step. The daemon's keeper thread
+# (_TypingKeepalive) repeats `start` every few seconds while a record exists AND
+# the batch is still being worked on, and ends the indicator — with a `stop`, so
+# it does not linger — when the work is over, after a hard cap, or after
+# repeated failures. The record carries no authority: the keeper only repeats a
+# start the bridge itself made for that user, and never creates a record, so a
+# late refresh cannot bring back an indicator somebody just stopped.
+TYPING_SESSION_FILE = os.path.join(BRIDGE, "typing_session.json")
+TYPING_KEEPALIVE_DEFAULT_SECS = 5.0   # the official client's cadence
+TYPING_KEEPALIVE_MIN_SECS = 2.0
+TYPING_KEEPALIVE_LIMIT_SECS = 60.0
+TYPING_MAX_DEFAULT_SECS = 300.0       # longest one batch keeps the indicator lit
+TYPING_MAX_MIN_SECS = 10.0
+TYPING_MAX_LIMIT_SECS = 3600.0
+TYPING_KEEPALIVE_MAX_FAILURES = 3     # consecutive failed refreshes, then give up
+_TYPING_OFF_WORDS = ("off", "false", "no", "disable", "disabled")
+
+
+def _env_float(name, default, lo, hi):
+    """A float from the environment, clamped to [lo, hi]; unset, blank,
+    unparseable or NaN reads as `default`."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value != value:  # NaN
+        return default
+    return min(hi, max(lo, value))
+
+
+def _typing_keepalive_secs():
+    """Seconds between keepalive refreshes (ILINK_TYPING_KEEPALIVE, default 5,
+    clamped to 2..60), or None when it is switched off (0, a negative number,
+    off / false / no)."""
+    raw = os.environ.get("ILINK_TYPING_KEEPALIVE", "").strip().lower()
+    if raw in _TYPING_OFF_WORDS:
+        return None
+    try:
+        if raw and float(raw) <= 0:
+            return None
+    except ValueError:
+        pass  # unparseable: _env_float falls back to the default
+    return _env_float("ILINK_TYPING_KEEPALIVE", TYPING_KEEPALIVE_DEFAULT_SECS,
+                      TYPING_KEEPALIVE_MIN_SECS, TYPING_KEEPALIVE_LIMIT_SECS)
+
+
+def _typing_max_secs():
+    """Longest one batch may keep the indicator lit (ILINK_TYPING_MAX_SECS,
+    default 300, clamped to 10..3600)."""
+    return _env_float("ILINK_TYPING_MAX_SECS", TYPING_MAX_DEFAULT_SECS,
+                      TYPING_MAX_MIN_SECS, TYPING_MAX_LIMIT_SECS)
+
+
+def _typing_session_read():
+    """(user id, started at) of the recorded typing session, or None when
+    there is none or the record is unusable."""
+    try:
+        with open(TYPING_SESSION_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        to, since = data["to"], data["since"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if (not isinstance(to, str) or not to or isinstance(since, bool)
+            or not isinstance(since, (int, float)) or not 0 < since < 1e12):
+        return None  # (NaN fails the comparison too)
+    return to, float(since)
+
+
+def _typing_session_write(to_user_id):
+    """Record that the indicator is being shown to `to_user_id` from now on.
+    Best effort: it only feeds the keepalive, never the reply."""
+    try:
+        _atomic_write(TYPING_SESSION_FILE,
+                      _json_writer({"to": to_user_id,
+                                    "since": round(time.time(), 3)}),
+                      durable=False)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _typing_session_clear(to_user_id=None, since=None):
+    """Remove the record — of `to_user_id` only when given, of one specific
+    session when `since` is given too. An unusable record goes whoever asks.
+    The read and the unlink are not one atomic step; losing that race costs a
+    keepalive for a batch that began in the same instant, nothing more."""
+    current = _typing_session_read()
+    if current is not None:
+        if to_user_id is not None and current[0] != to_user_id:
+            return
+        if since is not None and current[1] != since:
+            return
+    try:
+        os.unlink(TYPING_SESSION_FILE)
+    except OSError:
+        pass
+
+
 # getconfig / sendtyping are decorative calls; the official client gives them
 # 10 s (the other API calls get 15 s). The bridge used 20 s, which kept a
 # hook-mode `typing` command, and a daemon stop waiting for an in-flight one,
@@ -6972,12 +7295,19 @@ def _typing_ticket(to_user_id, token, force=False):
     return ticket
 
 
-def _do_typing(to_user_id, status_word):
+def _do_typing(to_user_id, status_word, record=True):
     """In-process half of cmd_typing: show/cancel the "typing..."
     indicator (status_word = start | stop). Returns (ok, message);
     cmd_typing is the CLI wrapper (prints the message). Decorative by
     design — a failure must never affect the reply flow (callers
-    ignore the result)."""
+    ignore the result).
+
+    `record` keeps the typing-session record (see "typing keepalive")
+    in step: a start writes it, a stop removes it BEFORE the network
+    call, so a keepalive tick that fires meanwhile cannot light the
+    indicator again. The keepalive's own calls pass record=False: it
+    repeats a start the bridge already made, it never creates or ends
+    a session itself."""
     status = {"start": 1, "stop": 2}.get(status_word)
     if status is None:
         return False, "TYPING_BAD_STATUS"
@@ -6985,6 +7315,11 @@ def _do_typing(to_user_id, status_word):
     token = s.get("bot_token")
     if not token:
         return False, "NO_TOKEN"
+    if record:
+        if status_word == "stop":
+            _typing_session_clear(to_user_id)
+        else:
+            _typing_session_write(to_user_id)
     try:
         ticket = _typing_ticket(to_user_id, token)
         if not ticket:
@@ -7477,6 +7812,163 @@ class _TypingPump:
             t.join(timeout)
 
 
+class _TypingKeepalive:
+    """Keeps the "typing..." indicator lit while a batch is being worked on
+    (see "typing keepalive" above for the record it follows).
+
+    One look (tick) at the typing-session record:
+      - none: nothing to do;
+      - older than `max_secs` the first time it is seen: left behind by an
+        earlier run, its indicator faded long ago — dropped without a call;
+      - past `max_secs` since it began, or no work in flight any more (nothing
+        waiting in ilink-pending.json and no claimed batch in
+        ilink-processing.json): ended with one `stop`, so the indicator does
+        not outlive the work;
+      - otherwise a `start` is repeated once `period` seconds have passed since
+        the last one. `max_failures` failures in a row end it silently (a
+        `stop` would fail the same way).
+    An unreadable queue file counts as "work in flight": the cap bounds it.
+    The look and the `start` are not one atomic step: when a stop slipped in
+    between, the refresh may have lit the indicator again, so the keeper
+    cancels it once more. Everything is best effort and nothing here can raise
+    into the daemon.
+
+    Timing is monotonic: a wall-clock step cannot stall the refreshes or make
+    a session look old. The wall clock is read once per session, only to age a
+    record written by a previous process."""
+
+    class _Kept:
+        __slots__ = ("to", "since", "first", "last", "fails")
+
+        def __init__(self, to, since, first, last):
+            self.to, self.since = to, since
+            self.first, self.last = first, last
+            self.fails = 0
+
+    def __init__(self, state_dir, period, max_secs, send=None, log=None,
+                 mono=time.monotonic, wall=time.time):
+        self._state_dir = state_dir
+        self.period = float(period)
+        self.max_secs = float(max_secs)
+        self.max_failures = TYPING_KEEPALIVE_MAX_FAILURES
+        self._send = send
+        self._log = log or (lambda line: None)
+        self._mono, self._wall = mono, wall
+        self._kept = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    # -- the decision ------------------------------------------------------
+    def _work_in_flight(self):
+        waiting = _pending_msgs_readonly(self._state_dir)
+        if waiting is None or waiting > 0:
+            return True
+        return os.path.exists(os.path.join(self._state_dir,
+                                           "ilink-processing.json"))
+
+    def _call(self, to, word):
+        try:
+            return (self._send or _do_typing)(to, word, record=False)
+        except Exception as e:  # noqa: BLE001 - decorative by design
+            return False, f"TYPING_ERROR:{e}"
+
+    def _end(self, kept, why, cancel):
+        self._kept = None
+        _typing_session_clear(kept.to, kept.since)
+        if cancel:
+            self._call(kept.to, "stop")
+        if why:
+            self._log(why)
+
+    def tick(self):
+        session = _typing_session_read()
+        if session is None:
+            self._kept = None
+            return
+        to, since = session
+        now = self._mono()
+        kept = self._kept
+        if kept is None or kept.to != to or kept.since != since:
+            age = max(0.0, self._wall() - since)
+            if age >= self.max_secs:
+                _typing_session_clear(to, since)
+                self._kept = None
+                return
+            # A record from before this process started is judged by its
+            # age: refresh at once when a period has passed, and the cap
+            # counts from the moment the session began, not from now.
+            kept = self._kept = self._Kept(to, since, now - age,
+                                           now - min(age, self.period))
+        if now - kept.first >= self.max_secs:
+            self._end(kept, f"TYPING_KEEPALIVE_CAP: stopped after "
+                            f"{self.max_secs:g}s", cancel=True)
+            return
+        if not self._work_in_flight():
+            self._end(kept, None, cancel=True)
+            return
+        if now - kept.last < self.period:
+            return
+        kept.last = now
+        ok, message = self._call(to, "start")
+        if _typing_session_read() is None:
+            # a stop landed while the refresh was in flight: undo the relight
+            self._call(to, "stop")
+            self._kept = None
+            return
+        if ok:
+            kept.fails = 0
+            return
+        kept.fails += 1
+        if kept.fails >= self.max_failures:
+            self._end(kept, f"TYPING_KEEPALIVE_GAVE_UP: {kept.fails} failures "
+                            f"in a row ({str(message)[:120]})", cancel=False)
+
+    # -- the thread --------------------------------------------------------
+    def _run(self):
+        interval = max(0.05, min(1.0, self.period / 2.0))
+        while not self._stop.wait(interval):
+            try:
+                self.tick()
+            except Exception as e:  # noqa: BLE001 - never kill the thread
+                self._log(f"TYPING_KEEPALIVE_ERROR: {type(e).__name__}: {e}"[:200])
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="ilink-typing-keepalive", daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout=None):
+        """Stop looking; wait up to `timeout` for a call in flight. The record
+        is left as it is: a restart picks a fresh one up where it left off."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+
+def _daemon_start_typing_keepalive(state_dir):
+    """Start the typing keeper unless ILINK_TYPING_KEEPALIVE switches it off.
+    Returns it, or None. Never raises: the indicator is decorative and must
+    not be able to stop the daemon from receiving."""
+    period = _typing_keepalive_secs()
+    if period is None:
+        _daemon_log(state_dir, "TYPING_KEEPALIVE: off")
+        return None
+    max_secs = _typing_max_secs()
+    try:
+        keeper = _TypingKeepalive(
+            state_dir, period, max_secs,
+            log=lambda line: _daemon_log(state_dir, line))
+        keeper.start()
+    except Exception as e:  # noqa: BLE001
+        _daemon_log(state_dir, f"TYPING_KEEPALIVE_START_FAILED:{e}"[:200])
+        return None
+    _daemon_log(state_dir, f"TYPING_KEEPALIVE: every {period:g}s, "
+                           f"at most {max_secs:g}s per batch")
+    return keeper
+
+
 def _daemon_land_batch(state_dir, payload, start_typing=None):
     """Land one poll batch to ilink-pending.json (atomic replace) and
     light typing for the owner sender — the same two steps the hook
@@ -7716,6 +8208,7 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
     print("DAEMON_START: hybrid poll daemon running", flush=True)
     backoff = 1
     typing_pump = _TypingPump()
+    keepalive = _daemon_start_typing_keepalive(state_dir)
     try:
         while True:
             if _daemon_stop_requested:
@@ -7849,6 +8342,8 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
         # Let an in-flight typing call finish (bounded): --once runs and
         # a graceful stop should not abandon it mid-request, but a
         # stalled endpoint must never hold the shutdown hostage.
+        if keepalive is not None:
+            keepalive.stop(DAEMON_TYPING_DRAIN_SECS)
         typing_pump.drain(DAEMON_TYPING_DRAIN_SECS)
         _daemon_log(state_dir, "DAEMON_STOP")
         _daemon_write_status(state_dir, "stopped")
@@ -9903,6 +10398,44 @@ def main(argv):
                   "(--key needs a value)", file=sys.stderr)
             return 2
         return cmd_proactive(argv[2], argv[3], key=key)
+    if cmd == "reply":
+        usage = ("ilink.py reply <to> --key <id> [--ctx <token>] [--json] "
+                 "[--no-guard] [--no-typing-stop] [<text>... | -]")
+        key = ctx = None
+        as_json, guard, typing_stop = False, True, True
+        pos = []
+        args = argv[2:]
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("--key", "--ctx"):
+                if i + 1 >= len(args):
+                    print(f"usage: {usage} ({a} needs a value)", file=sys.stderr)
+                    return 2
+                if a == "--key":
+                    key = args[i + 1]
+                else:
+                    ctx = args[i + 1]
+                i += 2
+                continue
+            if a == "--json":
+                as_json = True
+            elif a == "--no-guard":
+                guard = False
+            elif a == "--no-typing-stop":
+                typing_stop = False
+            elif a.startswith("--"):
+                print(f"usage: {usage} (unknown option {a})", file=sys.stderr)
+                return 2
+            else:
+                pos.append(a)
+            i += 1
+        if not pos or not key:
+            print(f"usage: {usage} (<to> and --key are required)",
+                  file=sys.stderr)
+            return 2
+        return cmd_reply(pos[0], pos[1:], key, ctx=ctx, as_json=as_json,
+                         guard=guard, typing_stop=typing_stop)
     if cmd == "typing":
         if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
             return 2
@@ -9989,11 +10522,11 @@ def main(argv):
     # for scripts. One usage line + the command list, on stderr like
     # every other usage error.
     print("usage: ilink.py <command> [args]  (commands: qrcode login "
-          "bind poll commit fetch-media health smoke-test watchdog "
+          "login-pin bind poll commit fetch-media health smoke-test watchdog "
           "rotate-chatlog append-chatlog rollback stats ledger-dump "
           "preflight "
           "prune-media version-check update-to update-offer-check "
-          "subscribe unsubscribe send proactive typing warm-typing "
+          "subscribe unsubscribe send reply proactive typing warm-typing "
           "daemon send-image send-file send-video send-voice "
           "proactive-image proactive-file proactive-video "
           "proactive-voice)", file=sys.stderr)
