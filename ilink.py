@@ -21,6 +21,7 @@ Usage:
   ilink.py reply <to> --key <id> [-|<text>...]  # one answer, several bubbles, ONE process (stdin: bubbles split by a `<<<bubble>>>` line, `<<<image:PATH>>>` for media); checks the queue, stops typing
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
+  ilink.py notify <start|stop>  # tell the backend this client started/stopped (official lifecycle call; best effort)
   ilink.py warm-typing  # refresh cached typing tickets (no indicator shown)
   ilink.py send-image <to> <ctx> <path> [--key <id>]   # reply with an image
   ilink.py send-file <to> <ctx> <path> [--key <id>]    # reply with a file
@@ -2384,6 +2385,8 @@ DAEMON_TOKEN_EXPIRED_SLEEP_SECS = 60  # wait between rounds when logged out
 DAEMON_TOKEN_STALE_SLEEP_SECS = 10  # wait between rounds inside the -14 backoff window
 DAEMON_POLL_ERROR_BACKOFF_MAX_SECS = 30
 DAEMON_TYPING_DRAIN_SECS = 5  # stop: wait this long for an in-flight typing call
+DAEMON_NOTIFY_STOP_WAIT_SECS = 3  # stop: wait this long for the lifecycle
+# notifications (ILINK_NOTIFY_LIFECYCLE=1); a slow endpoint never holds the exit
 DAEMON_LOG_MAX_LINES = 500
 DAEMON_LOCK_RETRIES = 3  # daemon: lock-held start attempts before
 # giving up with exit 2 (fix4 M-16: back off and retry, don't exit on
@@ -5197,6 +5200,178 @@ def _tidy_msg(m):
     return m
 
 
+# --- instant commands: answered by the bridge, no model turn -------------------
+# The official client answers a few slash commands itself (/echo ...) before a
+# message ever reaches its agent. This is the same idea, opt-in
+# (ILINK_INSTANT_COMMANDS=1): an owner's message that is exactly `/ping`,
+# `/status`, `/help` or `/echo <text>` is answered in the poll round — one send,
+# no worker woken, no model tokens spent — so the owner can check the channel
+# from the chat itself, even while Muse is busy or down. Nothing here runs a tool
+# or reaches Muse; the replies read local bridge state and nothing else.
+#
+# Exactly-once: the reply is keyless (a ledger key would bind the first text,
+# and a reply that carries a latency or a clock cannot be re-sent verbatim) and
+# the message id is recorded as seen the moment the reply is delivered, so a
+# crash before the cursor commit re-fetches the message and drops it instead of
+# answering twice. Anything else leaves the message on the normal path, exactly
+# as without this feature: a refused or failed send, a message without an id or a
+# context token, media, a quote, an unknown command, a command with extra words
+# ("/status of the project?" is a question for Muse, not a command), and
+# anything over the per-round cap.
+INSTANT_MAX_PER_ROUND = 5
+INSTANT_ECHO_MAX_CHARS = 2000
+INSTANT_LAG_MAX_MS = 600_000          # a longer "lag" is clock skew, not latency
+_ON_WORDS = ("1", "true", "yes", "on")   # what an opt-in env switch must say
+_INSTANT_RE = re.compile(r"^[/／]([A-Za-z][A-Za-z0-9_-]{0,31})(?:\s+(.+))?$", re.S)
+_PROCESS_STARTED = time.monotonic()
+
+
+def _instant_commands_enabled():
+    """ILINK_INSTANT_COMMANDS=1 (also true / yes / on). Anything else, unset
+    included, leaves the feature off: it changes what the worker sees."""
+    return (os.environ.get("ILINK_INSTANT_COMMANDS", "").strip().lower()
+            in _ON_WORDS)
+
+
+def _zh_duration(secs):
+    secs = int(max(0, secs))
+    days, rest = divmod(secs, 86400)
+    hours, rest = divmod(rest, 3600)
+    if days:
+        return f"{days}天{hours}小时"
+    if hours:
+        return f"{hours}小时{rest // 60}分"
+    return f"{rest // 60}分钟"
+
+
+def _warm_worker_alive(state_dir, now=None):
+    """True while a worker is parked in ilink-warm-wait.sh: its marker's
+    heartbeat is at most 45 s old and its `until` is still ahead (the same
+    test the hook script applies)."""
+    now = time.time() if now is None else now
+    try:
+        with open(os.path.join(state_dir, "ilink-warm.json"),
+                  encoding="utf-8") as f:
+            marker = json.load(f)
+        beat, until = float(marker["heartbeat"]), float(marker["until"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return now - beat <= 45 and until > now
+
+
+def _instant_command(m):
+    """(name, args) when message `m` is a plain, standalone owner text that is
+    one of the instant commands, else None."""
+    items = m.get("item_list")
+    if not isinstance(items, list) or len(items) != 1:
+        return None
+    item = items[0]
+    if item.get("type") != 1 or item.get("ref_msg"):
+        return None
+    text = ((item.get("text_item") or {}).get("text") or "").strip()
+    found = _INSTANT_RE.match(text)
+    if found is None:
+        return None
+    name, args = found.group(1).lower(), (found.group(2) or "").strip()
+    if name not in _INSTANT_COMMANDS:
+        return None
+    if name == "echo":
+        if len(args) > INSTANT_ECHO_MAX_CHARS:
+            return None
+    elif args:
+        return None
+    return name, args
+
+
+def _instant_lag_ms(m):
+    """Milliseconds between the server stamping the message and now, or None
+    when the stamp is missing or not credible (the clocks of two machines are
+    never in step: a negative or huge figure is skew, not latency)."""
+    try:
+        lag = time.time() * 1000.0 - float(m.get("create_time_ms"))
+    except (TypeError, ValueError):
+        return None
+    return int(lag) if 0 <= lag <= INSTANT_LAG_MAX_MS else None
+
+
+def _instant_reply_ping(m, args):
+    lag = _instant_lag_ms(m)
+    return "pong ✅" + (f"\n⏱ 消息送达约 {lag} ms" if lag is not None else "")
+
+
+def _instant_reply_echo(m, args):
+    if not args:
+        return "用法：/echo 要回显的文字"
+    lag = _instant_lag_ms(m)
+    return args + (f"\n\n⏱ 消息送达约 {lag} ms" if lag is not None else "")
+
+
+def _instant_reply_status(m, args):
+    state_dir = _hook_state_dir()
+    now = time.time()
+    waiting = _pending_msgs_readonly(state_dir)
+    if os.path.exists(os.path.join(state_dir, "ilink-processing.json")):
+        muse = "正在处理上一批消息"
+    elif _warm_worker_alive(state_dir, now):
+        muse = "待命中，随时接手"
+    else:
+        try:
+            beat_age = now - os.stat(os.path.join(state_dir, "ilink-heartbeat")).st_mtime
+        except OSError:
+            beat_age = None
+        if beat_age is not None and beat_age <= 120:
+            muse = "空闲，有新消息时会被唤醒"
+        else:
+            muse = "未检测到唤醒钩子的心跳，新消息可能没人接手"
+    lines = [f"✅ 桥接在线 · v{VERSION}"]
+    uptime = time.monotonic() - _PROCESS_STARTED
+    if uptime >= 60:
+        lines.append(f"已运行：{_zh_duration(uptime)}")
+    lines.append("排队消息：" + ("未知" if waiting is None else f"{waiting} 条"))
+    lines.append(f"Muse：{muse}")
+    return "\n".join(lines)
+
+
+def _instant_reply_help(m, args):
+    return ("以下指令由桥接直接回复，不经过 Muse：\n"
+            "/ping — 测试连通与延迟\n"
+            "/echo 文字 — 原样回显\n"
+            "/status — 桥接与 Muse 的状态\n"
+            "/help — 显示本帮助\n"
+            "其他消息照常交给 Muse。")
+
+
+_INSTANT_COMMANDS = {
+    "ping": _instant_reply_ping, "echo": _instant_reply_echo,
+    "status": _instant_reply_status, "help": _instant_reply_help,
+}
+
+
+def _instant_try(m, from_id, ctx):
+    """Answer message `m` when it is an instant command. True means it was
+    answered and recorded as seen — the caller must not queue it. False leaves
+    it on the normal path."""
+    found = _instant_command(m)
+    mid = m.get("message_id")
+    if found is None or not ctx or mid is None or str(mid) == "":
+        return False
+    try:
+        reply = _INSTANT_COMMANDS[found[0]](m, found[1])
+        if _validate_send_text(reply):
+            return False
+        rc, out = _capture_stdout(cmd_send, from_id, ctx, reply)
+    except Exception as e:  # noqa: BLE001 - never let a command cost the batch
+        print(f"INSTANT_REPLY_FAILED:{type(e).__name__}", file=sys.stderr)
+        return False
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if rc != 0 or not lines or lines[0] != "SEND_OK":
+        print(f"INSTANT_REPLY_FAILED:{(lines[0] if lines else f'rc={rc}')[:120]}",
+              file=sys.stderr)
+        return False
+    mark_seen([str(mid)])  # delivered: a re-fetch must not answer it again
+    return True
+
+
 def _poll_round():
     """One long-poll round, in-process (no stdout, no exit codes).
 
@@ -5304,6 +5479,8 @@ def _poll_round():
     pending_entries = {}
     pending_svr = {}
     echo_ids = set()  # bot message_ids echoed back this round (delivery confirmations)
+    instant_on = _instant_commands_enabled()
+    instant_done = 0  # owner commands the bridge answered itself this round
     for m in fresh:
         if m.get("message_type") == 2:
             # The bot's own words echoed back: cache only, never queue.
@@ -5359,6 +5536,12 @@ def _poll_round():
             # exactly when typing is needed most).
             contacts_updates.setdefault(from_id, {}).update(
                 {"context_token": ctx, "updated_at": int(time.time())})
+        if (instant_on and instant_done < INSTANT_MAX_PER_ROUND
+                and _instant_try(m, from_id, ctx)):
+            # Answered by the bridge and recorded as seen; its id still rides
+            # in the commit block (new_ids), so the cursor moves past it.
+            instant_done += 1
+            continue
         cache_parts = []
         cache_kinds = []
         media_pending = False  # this message carries media awaiting fetch
@@ -5458,10 +5641,13 @@ def _poll_round():
     # then submits the commit block below via `ilink.py commit`. A crash
     # before that simply re-fetches the same batch next poll — messages
     # may duplicate, but they are never lost.
-    return ("ok", {"msgs": msgs,
-                    "filtered": {"dropped": len(filtered_senders),
-                                 "senders": sorted(set(filtered_senders))},
-                    "commit": {"cursor": new_buf, "ids": new_ids}})
+    payload = {"msgs": msgs,
+               "filtered": {"dropped": len(filtered_senders),
+                            "senders": sorted(set(filtered_senders))},
+               "commit": {"cursor": new_buf, "ids": new_ids}}
+    if instant_done:  # only present when the feature answered something
+        payload["instant"] = instant_done
+    return "ok", payload
 
 
 def cmd_poll():
@@ -7357,6 +7543,68 @@ def cmd_typing(to_user_id, status_word):
     return 0 if ok else 1
 
 
+# --- lifecycle notifications ---------------------------------------------------
+# The official client tells the backend when a channel client starts and when it
+# stops: POST ilink/bot/msg/notifystart and .../notifystop, a body of base_info
+# only, answered with {ret, errmsg}. It only logs a non-zero ret or a failed
+# request and never lets one block startup or shutdown. What the backend does
+# with them is not documented, so the bridge treats them the same way — best
+# effort, bounded, never in the way of polling — and sends them only when asked:
+# `ilink.py notify start|stop`, or ILINK_NOTIFY_LIFECYCLE=1 so the daemon says
+# "started" when it begins polling and "stopped" when it ends.
+NOTIFY_API_TIMEOUT_SECS = 10
+
+
+def _do_notify(word):
+    """One lifecycle notification (start | stop). Returns (ok, message);
+    cmd_notify is the CLI wrapper. Decorative: it never touches the
+    token-stale bookkeeping, whatever the server answers."""
+    if word not in ("start", "stop"):
+        return False, "NOTIFY_BAD_ARG"
+    token = load_session().get("bot_token")
+    if not token:
+        return False, "NO_TOKEN"
+    try:
+        data = api("POST", f"ilink/bot/msg/notify{word}",
+                   {"base_info": _base_info()},
+                   token=token, timeout=NOTIFY_API_TIMEOUT_SECS)
+    except Exception as e:  # noqa: BLE001
+        return False, f"NOTIFY_ERROR:{describe_transport_error(e)}"
+    if not isinstance(data, dict) or api_error_code(data):
+        return False, f"NOTIFY_FAILED:{str(data)[:200]}"
+    return True, f"NOTIFY_OK:{word}"
+
+
+def cmd_notify(word):
+    """Tell the backend this client started or stopped (start | stop).
+    Exit 0 sent / 1 failed / 2 bad argument."""
+    ok, message = _do_notify(word)
+    print(message)
+    if message == "NOTIFY_BAD_ARG":
+        return 2
+    return 0 if ok else 1
+
+
+def _daemon_notify_lifecycle(state_dir, word, wait=0.0):
+    """ILINK_NOTIFY_LIFECYCLE=1 only: send `word` from a short-lived thread, so
+    a slow endpoint can hold neither the poll loop nor the shutdown for longer
+    than `wait` seconds, and log the outcome. Returns the thread or None."""
+    if os.environ.get("ILINK_NOTIFY_LIFECYCLE", "").strip().lower() not in _ON_WORDS:
+        return None
+
+    def run():
+        try:
+            _ok, message = _do_notify(word)
+        except Exception as e:  # noqa: BLE001
+            message = f"NOTIFY_ERROR:{type(e).__name__}"
+        _daemon_log(state_dir, f"NOTIFY_{word.upper()}: {message}"[:200])
+    thread = threading.Thread(target=run, name=f"ilink-notify-{word}", daemon=True)
+    thread.start()
+    if wait:
+        thread.join(wait)
+    return thread
+
+
 def cmd_warm_typing():
     """Pre-warm cached typing tickets (BACKLOG: typing-ticket warmup).
 
@@ -8209,6 +8457,7 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
     backoff = 1
     typing_pump = _TypingPump()
     keepalive = _daemon_start_typing_keepalive(state_dir)
+    notify_start = _daemon_notify_lifecycle(state_dir, "start")  # opt-in
     try:
         while True:
             if _daemon_stop_requested:
@@ -8263,6 +8512,10 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
             if status == "ok":
                 backoff = 1
                 msgs = payload["msgs"]
+                if payload.get("instant"):
+                    _daemon_log(state_dir, f"INSTANT: the bridge answered "
+                                f"{payload['instant']} command(s) itself, "
+                                f"worker not woken for them")
                 landed = True
                 if msgs:
                     # Fix4 H-08: a skipped landing means the batch was
@@ -8345,6 +8598,11 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
         if keepalive is not None:
             keepalive.stop(DAEMON_TYPING_DRAIN_SECS)
         typing_pump.drain(DAEMON_TYPING_DRAIN_SECS)
+        if notify_start is not None:
+            # "stopped" must not overtake a "started" still in flight.
+            notify_start.join(DAEMON_NOTIFY_STOP_WAIT_SECS)
+            _daemon_notify_lifecycle(state_dir, "stop",
+                                     wait=DAEMON_NOTIFY_STOP_WAIT_SECS)
         _daemon_log(state_dir, "DAEMON_STOP")
         _daemon_write_status(state_dir, "stopped")
         try:
@@ -10440,6 +10698,10 @@ def main(argv):
         if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
             return 2
         return cmd_typing(argv[2], argv[3])
+    if cmd == "notify":
+        if not _need(argv, 3, "ilink.py notify <start|stop>"):
+            return 2
+        return cmd_notify(argv[2])
     if cmd == "warm-typing":
         return cmd_warm_typing()
     if cmd == "daemon":
@@ -10526,8 +10788,8 @@ def main(argv):
           "rotate-chatlog append-chatlog rollback stats ledger-dump "
           "preflight "
           "prune-media version-check update-to update-offer-check "
-          "subscribe unsubscribe send reply proactive typing warm-typing "
-          "daemon send-image send-file send-video send-voice "
+          "subscribe unsubscribe send reply proactive typing notify "
+          "warm-typing daemon send-image send-file send-video send-voice "
           "proactive-image proactive-file proactive-video "
           "proactive-voice)", file=sys.stderr)
     return 2
