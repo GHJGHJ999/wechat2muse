@@ -350,7 +350,7 @@ python3 ilink.py health              # api: / features: / QR login: の 3 行も
 Tencent のドキュメントとソースに従って実装しました。4000 文字を超えるテキスト、
 `notifystart` / `notifystop`、更新された「入力中…」にサーバーがどう反応するかは、実機でしか
 分かりません。[`docs/PROTOCOL.md`](docs/PROTOCOL.md) の末尾に 6 ステップの実機チェックリスト
-があり、どの項目にも無効化スイッチがあります。テストについては、1,474 件のテスト
+があり、どの項目にも無効化スイッチがあります。テストについては、1,478 件のテスト
 スイート全体が Python 3.10〜3.13 で通っており、新機能ごとにミューテーションテストも
 行いました（`ilink.py` に 390 か所以上の欠陥を意図的に注入し、挙動が変わるものは 1 つ残らず
 少なくとも 1 つのテストが失敗することを確認しています。等価なものは手作業で見分けました）。「どう検証したか」の差分テストはリクエスト
@@ -682,7 +682,9 @@ python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
   Windows にはありません。ロックは縮退し、`ilink.py daemon` は起動を拒否します
   （`DAEMON_LOCK_ERROR`）。テストスイートにも POSIX 前提のテストが約 50 件あります。
   Windows では WSL を使うか、`qrcode` / `login` のような 1 回きりのコマンドの実行場所
-  としてのみ使ってください。CI は Linux のみ（Python 3.10 / 3.11 / 3.12）です。
+  としてのみ使ってください。`.gitattributes` が全てのテキストファイルを LF に固定する
+  ため、Windows でクローンしても（`core.autocrlf=true` のままでも）shell スクリプトは
+  bash でそのまま動きます。CI は Linux のみ（Python 3.10 / 3.11 / 3.12）です。
 
 ## インシデントログ：bot が「--key」を送った夜
 

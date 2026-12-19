@@ -293,7 +293,7 @@ python3 ilink.py health              # 多了 api: / features: / QR login: 三�
 iLink 服务器**。官方行为是对照腾讯插件的文档与源码实现的；服务端对超过 4000 字的
 文本、`notifystart` / `notifystop`、续期的“正在输入”实际怎么反应，要真机才知道。
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 末尾有一份 6 步真机验收清单，每一项都有关闭
-开关。测试方面：全套 1474 个用例在 Python 3.10 到 3.13 上全部通过；每个新功能另做了
+开关。测试方面：全套 1478 个用例在 Python 3.10 到 3.13 上全部通过；每个新功能另做了
 变异测试（在 `ilink.py` 里人为注入 390 多处缺陷；凡是会改变行为的，逐个确认至少有一个
 测试会失败，等价的变异体则人工甄别）；
 下面「怎么验证的」里的差分测试这次连请求头也一并比对，分别对原版 1.3.3 和 1.4.0 各跑了
@@ -543,8 +543,9 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   驱动锁等文件锁依赖 `fcntl`，Windows 原生没有——锁会降级，
   `ilink.py daemon` 直接拒绝启动（`DAEMON_LOCK_ERROR`），测试套件里
   约 50 个测试需要 POSIX。在 Windows 上请用 WSL，或只把它当
-  `qrcode` / `login` 一类一次性命令的运行环境。CI 只跑 Linux
-  （Python 3.10 / 3.11 / 3.12）。
+  `qrcode` / `login` 一类一次性命令的运行环境。`.gitattributes` 把所有文本
+  文件固定为 LF，所以在 Windows 上克隆（哪怕 `core.autocrlf=true`）之后，
+  shell 脚本仍能被 bash 正常执行。CI 只跑 Linux（Python 3.10 / 3.11 / 3.12）。
 
 ## 事故手记：分身有天半夜发了句 --key
 

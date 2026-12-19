@@ -163,7 +163,7 @@ owner (`QR login:`). None of the three changes the verdict.
 
 ## 5. Evidence, and its limits
 
-* **Tests.** The full suite (1,474 tests) passes on Python 3.10, 3.11, 3.12
+* **Tests.** The full suite (1,478 tests) passes on Python 3.10, 3.11, 3.12
   and 3.13 (Linux, current `cryptography`, `py_compile -W error` clean). The
   `reply` splitter has a property-based fuzz on top of its example tests.
 * **Differential runs.** `bench/differential.py` replays 19 scripted

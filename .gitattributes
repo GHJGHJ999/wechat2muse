@@ -1,0 +1,14 @@
+# Text files are LF in the repository AND in every working tree, whatever
+# core.autocrlf says on the machine that clones it. The hook scripts run under
+# bash, and one CR is enough to break them ("$'\r': command not found"); a
+# Windows clone with core.autocrlf=true -- or a `git archive` taken there --
+# used to produce exactly that.
+# 文本文件在仓库和所有工作区里一律 LF，不受本机 core.autocrlf 影响：
+# shell 脚本里混入一个 CR 就会让 hook 报错。
+* text=auto eol=lf
+
+# Pictures are never touched.
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.gif binary

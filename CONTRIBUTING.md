@@ -37,6 +37,11 @@ signals, shell scripts) and the daemon refuses to start; develop under
 WSL instead. A new test that needs `fcntl` should say so with
 `@unittest.skipIf(ilink.fcntl is None, "...")` rather than fail.
 
+Every text file is LF: `.gitattributes` enforces it, so a clone made with
+`core.autocrlf=true` still has shell scripts bash accepts, and
+`tests/test_repo_line_endings.py` fails if a CR sneaks into a script, a
+document or a workflow.
+
 ## Ground rules
 
 - **The core client stays dependency-free.** `ilink.py` uses only the

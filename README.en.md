@@ -362,7 +362,7 @@ was implemented from Tencent's documentation and source; how the server
 reacts to text over 4000 characters, to `notifystart` / `notifystop` and to a
 refreshed "typing…" is only knowable on a real device. The end of
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) has a six-step device checklist, and
-every item has an off switch. On testing: the full suite (1,474 tests) passes
+every item has an off switch. On testing: the full suite (1,478 tests) passes
 on Python 3.10 through 3.13; each new feature was also mutation-tested (over
 390 defects injected into `ilink.py`; every one that changes behaviour was
 confirmed to fail at least one test, the equivalent ones were picked out by
@@ -720,8 +720,9 @@ The data directory defaults to `./data/` and can be overridden with the
   native Windows lacks — the locks degrade, `ilink.py daemon` refuses to
   start (`DAEMON_LOCK_ERROR`), and about 50 tests in the suite need POSIX.
   On Windows use WSL, or treat it only as a place to run one-shot commands
-  such as `qrcode` / `login`. CI runs on Linux only (Python 3.10 / 3.11 /
-  3.12).
+  such as `qrcode` / `login`. `.gitattributes` pins every text file to LF, so
+  a Windows clone (even with `core.autocrlf=true`) still gives shell scripts
+  that bash accepts. CI runs on Linux only (Python 3.10 / 3.11 / 3.12).
 
 ## Incident log: the night the bot sent "--key"
 
