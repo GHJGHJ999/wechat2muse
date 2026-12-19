@@ -39,7 +39,7 @@ against `ilinkai.weixin.qq.com`" — see section 5.
 | `POST ilink/bot/getuploadurl` + CDN | AES-128-ECB upload through the encrypted CDN | Same, including the two encoding traps documented in the code. ECB is a protocol requirement, not an integrity guarantee | Conformant |
 | `POST ilink/bot/getconfig`, `sendtyping` | A `typing_ticket` from `getconfig`, then `sendtyping` status 1 / 2 | Same; tickets are cached 9 minutes. Refreshing the indicator every 5 s is section 2 | Conformant |
 | `POST ilink/bot/msg/notifystart`, `notifystop` | Sent when the client starts and stops | `ilink.py notify start\|stop`; the daemon sends them when `ILINK_NOTIFY_LIFECYCLE=1`. 10 s call timeout, and the daemon's stop waits at most 3 s | Request shape conformant, **effect unverified**; off by default |
-| `get_bot_qrcode`, `get_qrcode_status` (QR login) | POST with `{"local_token_list": []}`; statuses `wait`, `scaned`, `confirmed`, `expired`, `need_verifycode`, `verify_code_blocked`, `scaned_but_redirect`, `binded_redirect`; digits ride on the next poll as `verify_code`; the redirect host takes over polling | Same (POST first, the old GET as a fallback). The digits come from `ilink.py login-pin` (or a terminal) and are never printed. Stricter than the official client in one place: a redirect host is followed only if it is `https`, a bare DNS name under `qq.com` / `wechat.com` (plus `ILINK_HOST_ALLOW`) | Conformant (1.5) |
+| `get_bot_qrcode`, `get_qrcode_status` (QR login) | POST with `{"local_token_list": []}`; statuses `wait`, `scaned`, `confirmed`, `expired`, `need_verifycode`, `verify_code_blocked`, `scaned_but_redirect`, `binded_redirect`; digits ride on the next poll as `verify_code`; the redirect host takes over polling | Same (POST first, the old GET as a fallback). The digits come from `ilink.py login-pin` (or a terminal) and are never printed. Stricter than the official client in one place: a redirect host is followed only if it is `https`, a bare DNS name under `qq.com` / `wechat.com` (plus `ILINK_HOST_ALLOW`). `ILINK_LOGIN_VERIFY_PIN=1` (or `--verify-pin`) adds `bot_spam_business_data`, the base64 of `{"verify_pin":1}`, to the code request as the official `verifyPin` does, and then never falls back to the body-less GET | Conformant (1.5); whether the server then always asks for the PIN is its decision |
 | Request identity | Headers `iLink-App-Id: bot` and `iLink-App-ClientVersion` (the plugin version packed as `0x00MMNNPP`, as a decimal string); `base_info {channel_version, bot_agent}` | Sent on every call: `channel_version` is `2.4.10/wechat2muse-<version>` (the server reads the first three numbers; the rest is a free suffix), `bot_agent` is `wechat2muse/<version>`. `ILINK_CLIENT_IDENTITY=0` restores the exact pre-1.5 wire format | Conformant (1.5) |
 | API host | After login, calls go to the `baseurl` the login returned | Same, but only if the saved value passes the same host check as a login redirect; otherwise the default host. `ILINK_BASE_URL` overrides, `ILINK_USE_SESSION_BASEURL=0` ignores the saved host | Conformant (1.5), stricter |
 | Error codes | `-14` in `ret` / `errcode` / `code` = session expired; the official client pauses for an hour | `-14` in any of the three fields counts. A streak shorter than an hour is `TOKEN_STALE` (transient: keep polling, do not ask for a re-scan); a longer one is `TOKEN_EXPIRED`; any successful call resets it | Conformant (1.5) |
@@ -100,6 +100,25 @@ redirects and QR refreshes the two-step form has. The code's id never leaves
 the process, which matters because `qrcode` prints only a prefix of it when
 its output is a pipe (on purpose: the id is a login credential). *Extension.*
 
+**Connecting without stalls.** The JSON API goes over a keep-alive pool, so
+most calls never connect at all. A call that does have to open a connection
+used to hand every address of the host the whole request timeout in turn
+(`socket.create_connection`): with 40 s for a poll or a send, one dead
+address — a broken IPv6 route, one down member of a multi-address record —
+held a message back by up to 40 s. Two changes, only for connections the pool
+opens: the connect phase (TCP, plus the TLS handshake for https) is bounded by
+`ILINK_CONNECT_TIMEOUT` (10 s) while the request keeps its own timeout, and a
+name with several addresses is raced as RFC 8305 describes — families
+interleaved, the next attempt after 250 ms or at once when the previous one
+failed, first to complete wins, every other socket closed. A host with one
+address takes exactly the path `create_connection` takes, and
+`ILINK_CONNECT_HEDGE=0` gives back the stock classes. Transport only: what is
+sent does not change. The numbers are the runtime defaults of the official
+plugin's own HTTP stack (checked on Node 26: undici's connect timeout is 10 s
+and Node's `autoSelectFamily` is on). *Extension; exercised on real loopback
+sockets, including a listener that drops SYNs, and on a simulated clock for
+the exact schedule — never against the real server.*
+
 **Exactly-once sending, owner allowlist, inbound dedupe.** The SQLite send
 ledger, `owner.json`, the seen-id store and the two-phase cursor are
 bridge-only mechanisms that existed before 1.5 and are unchanged.
@@ -113,12 +132,17 @@ bridge-only mechanisms that existed before 1.5 and are unchanged.
 | Outbound voice | The channel silently drops it (success response, never shown). `send-voice` / `proactive-voice` stay disabled; send audio as a file. |
 | Outbound quotes (`ref_msg`) | Tried live in 2026-10: delivered as a plain message without the quote. |
 | Reading the owner's own chats, contacts or Moments | The protocol has no such endpoints. |
+| The official client's outbound Markdown filter | Measured by running the plugin's own `StreamingMarkdownFilter` (3.0.0-beta-1): it removes the `*` / `_` of any emphasis pair that wraps CJK text, so `把 user_id 改成 account_id 并检查` goes out as `把 userid 改成 accountid 并检查` and `单价*数量 + 运费*2` as `单价数量 + 运费2`; it also drops `#####` / `######` markers and images. Copying it would corrupt identifiers in exactly the technical Chinese replies this bridge exists for. AGENTS.md passes the useful part on as advice (bold, not italics, in Chinese text) and the bridge sends Markdown as written. |
+| Real-name authorization (`get_auth_url`, `bot_spam_ticket`) | The official 3.0 betas ask for it only when someone binds a bot that is *not their own*; binding your own account skips it, and that is the only case this bridge has (the person who scans is the person who is served). Not implemented. |
+| `SKRouteTag` header / `_cradle_hostname` query parameter | Tencent's routing for its own test environments (`routeTag` in the plugin's config). Nothing to configure for a production account. |
+| Scanner-only owner binding | The 3.0 plugin admits only the account that scanned the login QR code (`ilink_user_id` from the confirmation). The bridge's `bind` still lets the first sender inside its window win. Tying the window to the scanner would close that race, but it assumes `ilink_user_id` equals the `from_user_id` of that person's messages — probably true, not yet seen on a device — so it is not the default. `health` prints whether the scanner is one of the owners (`QR login:`); check it after binding. |
 
 ## 4. New switches (all optional)
 
 | Variable | Default | Effect |
 |---|---|---|
 | `ILINK_CLIENT_IDENTITY` | on | `0` restores the pre-1.5 wire format (no identity headers, `base_info` with `channel_version` only) |
+| `ILINK_LOGIN_VERIFY_PIN` | off | `1` / `true` / `yes` / `on` (or `--verify-pin` on `qrcode` and `login --new`) asks the server to require the phone PIN at login |
 | `ILINK_CHANNEL_VERSION`, `ILINK_BOT_AGENT` | — | Override the declared version string (must start with `N.N.N`) / agent string (sanitised) |
 | `ILINK_USE_SESSION_BASEURL` | on | `0` ignores the host the login returned |
 | `ILINK_HOST_ALLOW` | — | Extra domains (comma separated) a login redirect or saved host may use, besides `qq.com` and `wechat.com` |
@@ -130,6 +154,8 @@ bridge-only mechanisms that existed before 1.5 and are unchanged.
 | `ILINK_WARM_POLL` | 0.25 | Seconds between queue checks while a worker is warm (`ilink-warm-wait.sh`) |
 | `ILINK_WARM_HEARTBEAT` | 5 | Seconds between marker refreshes (clamped 1–15; the hook treats a marker as dead after 45) |
 | `ILINK_WARM_IDLE`, `ILINK_WARM_TOTAL` | 180, 1800 | Quiet seconds before the warm worker leaves / the cap on one warm session |
+| `ILINK_CONNECT_TIMEOUT` | 10 | Seconds a new connection may take to connect (TCP, plus the TLS handshake for https), clamped 1–60; the request keeps its own timeout |
+| `ILINK_CONNECT_HEDGE` | on | `0` / `false` / `no` / `off` gives back sequential connecting with no connect bound |
 
 `ilink.py health` prints what the switches resolve to (`features:`), the host
 calls go to (`api:`), and whether the account that scanned the QR code is an
@@ -137,7 +163,7 @@ owner (`QR login:`). None of the three changes the verdict.
 
 ## 5. Evidence, and its limits
 
-* **Tests.** The full suite (1,385 tests) passes on Python 3.10, 3.11, 3.12
+* **Tests.** The full suite (1,474 tests) passes on Python 3.10, 3.11, 3.12
   and 3.13 (Linux, current `cryptography`, `py_compile -W error` clean). The
   `reply` splitter has a property-based fuzz on top of its example tests.
 * **Differential runs.** `bench/differential.py` replays 19 scripted
@@ -154,9 +180,11 @@ owner (`QR login:`). None of the three changes the verdict.
   the switch is on, the identity headers and `base_info`.
 * **Mutation testing.** Each new feature's tests were checked by injecting
   defects into `ilink.py` (inverted conditions, dropped lines, swapped
-  constants — over 300 in all) and into the harness helpers (29 more),
-  confirming a test fails for every one. A survivor meant a missing test,
-  and each one found was fixed.
+  constants — over 390 in all) and into the harness helpers (29 more),
+  confirming a test fails for every one that changes behaviour (equivalent
+  mutants, such as base64 against URL-safe base64 for a payload with no `+`
+  or `/`, were picked out by hand). A survivor meant a missing test, and
+  each one found was fixed.
 * **Crash testing.** `bench/chaos.py` kills each command at every crash point
   (every fsync, rename, request, SQLite commit) and checks the exactly-once
   invariants. 1.5 adds a scenario that does this to a three-bubble `reply`
@@ -184,7 +212,9 @@ off switch if it misbehaves.
    should be OK or the same warnings as before the upgrade.
 2. Log in again only if you must: `python3 ilink.py login --new`. If the
    phone asks for digits, the output says `LOGIN_PIN_REQUIRED`; answer with
-   `python3 ilink.py login-pin <digits>`.
+   `python3 ilink.py login-pin <digits>`. (WeChat has announced that binding
+   will require the PIN; `login --new --verify-pin` asks for it now, so the
+   step can be rehearsed.)
 3. Set `ILINK_INSTANT_COMMANDS=1` where the daemon runs, restart it, and send
    `/ping` from WeChat. Expect `pong ✅` and a delivery latency.
 4. Ask Muse for something long (a few thousand characters): expect two or

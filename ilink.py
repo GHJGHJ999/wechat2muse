@@ -2,10 +2,11 @@
 """iLink WeChat bot client (official Tencent protocol, no OpenClaw needed).
 
 Usage:
-  ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
+  ilink.py qrcode [--verify-pin]  # get login QR, save image, print QR_CODE:<id>
+                               # --verify-pin (or ILINK_LOGIN_VERIFY_PIN=1): ask the server to require the phone PIN
   ilink.py status <qrcode>     # poll scan status once (JSON)
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
-  ilink.py login --new [wait_secs]  # the whole login in one command: fetch a QR code, print QR_IMAGE:<path>, wait for the scan (the id never leaves the process, so it works with piped output)
+  ilink.py login --new [wait_secs] [--verify-pin]  # the whole login in one command: fetch a QR code, print QR_IMAGE:<path>, wait for the scan (the id never leaves the process, so it works with piped output)
   ilink.py login-pin <digits>  # hand the digits the phone shows to a waiting `login` (LOGIN_PIN_REQUIRED)
   ilink.py bind [seconds] [--force]  # one 10-min owner-binding window (first sender wins + welcome)
                                # --force only: open the window even when owner.json exists but is corrupt
@@ -75,6 +76,7 @@ import random
 import re
 import secrets
 import select
+import selectors
 import signal
 import socket
 import sys
@@ -4347,12 +4349,214 @@ def _proxy_applies(scheme, netloc):
         return True
 
 
+# --- Connecting: bounded, and raced across a host's addresses ---------------------
+# socket.create_connection() tries a host's addresses one after another and
+# hands each the WHOLE request timeout (40 s for sendmessage and getupdates).
+# A name whose first address goes nowhere — an IPv6 route that is broken, one
+# dead member of a multi-address record — therefore stalled every NEW
+# connection by up to 40 s before the next address was even tried: exactly the
+# latency a message pays on its way to Muse and back. Two changes, for the
+# connections this pool opens (a reused connection never connects):
+#   * the connect phase — TCP, plus the TLS handshake for https — is bounded by
+#     ILINK_CONNECT_TIMEOUT (default 10 s, clamped to 1..60: the official
+#     client's undici default) instead of the whole request timeout; the
+#     request itself keeps its own timeout, set as soon as the connection is up;
+#   * when the name has several addresses the attempts are staggered the way
+#     RFC 8305 ("Happy Eyeballs") describes: the next address starts when the
+#     previous attempt has failed, or after 250 ms without a winner; the first
+#     attempt to complete wins and every other socket is closed. A host with a
+#     single address takes exactly the path socket.create_connection takes.
+# ILINK_CONNECT_HEDGE=0 gives the stock classes back: sequential connect, no
+# connect bound. Nothing else in the transport changes.
+CONNECT_TIMEOUT_DEFAULT_SECS = 10.0
+CONNECT_TIMEOUT_MIN_SECS = 1.0
+CONNECT_TIMEOUT_MAX_SECS = 60.0
+CONNECT_ATTEMPT_DELAY_SECS = 0.25  # RFC 8305 "Connection Attempt Delay"
+_CONNECT_IN_PROGRESS = frozenset(
+    getattr(errno, name) for name in
+    ("EINPROGRESS", "EWOULDBLOCK", "EAGAIN", "WSAEWOULDBLOCK")
+    if hasattr(errno, name))
+
+
+def _connect_hedge_enabled():
+    """ILINK_CONNECT_HEDGE=0 (also false / no / off) turns it off."""
+    return (os.environ.get("ILINK_CONNECT_HEDGE", "").strip().lower()
+            not in ("0", "false", "no", "off"))
+
+
+def _connect_timeout_cap():
+    """Seconds the connect phase may take (ILINK_CONNECT_TIMEOUT)."""
+    return _env_float("ILINK_CONNECT_TIMEOUT", CONNECT_TIMEOUT_DEFAULT_SECS,
+                      CONNECT_TIMEOUT_MIN_SECS, CONNECT_TIMEOUT_MAX_SECS)
+
+
+def _interleave_families(infos):
+    """getaddrinfo() results reordered the RFC 8305 way: the family of the
+    first result leads, then the families alternate, and each family keeps the
+    order the resolver gave it."""
+    queues = {}
+    for info in infos:
+        queues.setdefault(info[0], []).append(info)
+    lanes = list(queues.values())
+    ordered = []
+    while lanes:
+        for lane in lanes:
+            ordered.append(lane.pop(0))
+        lanes = [lane for lane in lanes if lane]
+    return ordered
+
+
+def _race_connect(infos, timeout, delay, source_address):
+    """Connect to the first of `infos` that answers: the attempts start one
+    after another (the next one when the previous attempt has failed or after
+    `delay` seconds), run side by side, and the first to complete wins. Every
+    other socket is closed. Fails with the last attempt's error when all of
+    them fail, with TimeoutError when `timeout` seconds pass first. The
+    returned socket is connected and in blocking mode."""
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    pending = []  # sockets whose connect is in flight
+    errors = []
+    winner = None
+    timed_out = False
+    nxt = 0
+    start_at = 0.0
+    try:
+        while winner is None:
+            now = time.monotonic()
+            if nxt < len(infos) and (not pending or now >= start_at):
+                family, socktype, proto, _canon, sockaddr = infos[nxt]
+                nxt += 1
+                start_at = now + delay
+                sock = None
+                try:
+                    sock = socket.socket(family, socktype, proto)
+                    sock.setblocking(False)
+                    if source_address:
+                        sock.bind(source_address)
+                    rc = sock.connect_ex(sockaddr)
+                    if rc == 0:
+                        winner = sock
+                        continue
+                    if rc not in _CONNECT_IN_PROGRESS:
+                        raise OSError(rc, os.strerror(rc))
+                    selector.register(sock, selectors.EVENT_WRITE)
+                    pending.append(sock)
+                except OSError as e:
+                    errors.append(e)
+                    start_at = 0.0  # a failure starts the next address at once
+                    if sock is not None:
+                        sock.close()
+                except BaseException:  # (the sockets already pending are
+                    if sock is not None:  # closed by the finally below)
+                        sock.close()
+                    raise
+                continue
+            if not pending:
+                break  # nothing in flight and nothing left to start
+            wait = deadline - now
+            if nxt < len(infos):
+                wait = min(wait, start_at - now)
+            if wait <= 0:
+                timed_out = True  # (a due start was handled above)
+                break
+            for key, _events in selector.select(wait):
+                sock = key.fileobj
+                selector.unregister(sock)
+                pending.remove(sock)
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err == 0:
+                    winner = sock
+                    break
+                errors.append(OSError(err, os.strerror(err)))
+                start_at = 0.0
+                sock.close()
+    finally:
+        for sock in pending:
+            sock.close()
+        selector.close()
+    if winner is not None:
+        winner.setblocking(True)
+        return winner
+    if timed_out:
+        raise TimeoutError("timed out")
+    raise errors[-1]  # every attempt failed: report the last, as stock does
+
+
+def _hedged_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                              source_address=None):
+    """socket.create_connection(), but a name with several addresses is
+    raced (see above). Same signature, so http.client can use it as is."""
+    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None:
+        return socket.create_connection(address, timeout, source_address)
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    if len(infos) == 1:  # one address: create_connection's own steps
+        family, socktype, proto, _canon, sockaddr = infos[0]
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+    sock = _race_connect(_interleave_families(infos), timeout,
+                         CONNECT_ATTEMPT_DELAY_SECS, source_address)
+    sock.settimeout(timeout)
+    return sock
+
+
+class _BoundedConnectMixin:
+    """For the connection classes the pool opens: the connect phase (TCP, and
+    the TLS handshake for https) gets the shorter ILINK_CONNECT_TIMEOUT when
+    that is below the request timeout, the addresses of the host are raced,
+    and the request's own timeout is back in force once the connection is up
+    (as the pool and _exchange expect)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _hedged_create_connection
+
+    def connect(self):
+        full = self.timeout
+        cap = _connect_timeout_cap()
+        bounded = full is None or full > cap
+        if bounded:
+            self.timeout = cap
+        try:
+            super().connect()
+        finally:
+            self.timeout = full
+        if bounded and self.sock is not None:
+            self.sock.settimeout(full)
+
+
+class _BoundedHTTPConnection(_BoundedConnectMixin, http.client.HTTPConnection):
+    pass
+
+
+if _ssl is not None:
+    class _BoundedHTTPSConnection(_BoundedConnectMixin,
+                                  http.client.HTTPSConnection):
+        pass
+
+
 def _new_connection(scheme, host, port, timeout):
     HTTP_STATS["connects"] += 1
+    hedge = _connect_hedge_enabled()
     if scheme == "https":
-        return http.client.HTTPSConnection(
-            host, port, timeout=timeout, context=_ssl_context())
-    return http.client.HTTPConnection(host, port, timeout=timeout)
+        cls = (_BoundedHTTPSConnection if hedge
+               else http.client.HTTPSConnection)
+        return cls(host, port, timeout=timeout, context=_ssl_context())
+    cls = _BoundedHTTPConnection if hedge else http.client.HTTPConnection
+    return cls(host, port, timeout=timeout)
 
 
 _PEER_GONE_ERRORS = (ConnectionError,) + (
@@ -4612,6 +4816,41 @@ def save_session(s):
     _atomic_write(SESSION_FILE, _json_writer(s))
 
 
+# `bot_spam_business_data` of the official client: standard base64 of the UTF-8
+# JSON {"verify_pin":1}, no spaces — "ask the backend to require the PIN the
+# phone shows". (Its own switch is `verifyPin` / OPENCLAW_WEIXIN_VERIFY_PIN.)
+_VERIFY_PIN_BUSINESS_DATA = base64.b64encode(
+    json.dumps({"verify_pin": 1}, separators=(",", ":")).encode("utf-8")
+).decode("ascii")
+
+
+def _verify_pin_requested():
+    """ILINK_LOGIN_VERIFY_PIN=1 (also true / yes / on): the QR code is
+    requested with the PIN check forced. Off unless asked: whether a login
+    needs the PIN is otherwise the server's decision, and the bridge already
+    answers it when it is asked (`need_verifycode`, `login-pin`)."""
+    return os.environ.get("ILINK_LOGIN_VERIFY_PIN", "").strip().lower() in _ON_WORDS
+
+
+@contextlib.contextmanager
+def _verify_pin_flag(on):
+    """`--verify-pin` on the command line: force the PIN request for the
+    duration of one command, then put the environment back exactly as it was
+    (main() is also called in-process, by tests and by wrappers)."""
+    if not on:
+        yield
+        return
+    old = os.environ.get("ILINK_LOGIN_VERIFY_PIN")
+    os.environ["ILINK_LOGIN_VERIFY_PIN"] = "1"
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("ILINK_LOGIN_VERIFY_PIN", None)
+        else:
+            os.environ["ILINK_LOGIN_VERIFY_PIN"] = old
+
+
 def _fetch_qrcode():
     """Fetch a fresh QR code. Returns the raw get_bot_qrcode response.
 
@@ -4623,10 +4862,19 @@ def _fetch_qrcode():
     without a qrcode falls back to the old GET, which is known to work, so
     a gateway that only knows one of the two still logs in. Transport
     failures are not retried here (the second attempt would wait out the
-    same dead network)."""
+    same dead network).
+
+    With ILINK_LOGIN_VERIFY_PIN the body also carries bot_spam_business_data
+    (see above) and there is NO fall back to the body-less GET: a QR code
+    that silently dropped the PIN request would be a downgrade of the very
+    check that was asked for, so the failure is reported instead."""
     path = "ilink/bot/get_bot_qrcode?bot_type=3"
+    body = {"local_token_list": []}
+    if _verify_pin_requested():
+        body["bot_spam_business_data"] = _VERIFY_PIN_BUSINESS_DATA
+        return api("POST", path, body)
     try:
-        data = api("POST", path, {"local_token_list": []})
+        data = api("POST", path, body)
     except urllib.error.HTTPError:
         data = None
     if isinstance(data, dict) and data.get("qrcode"):
@@ -10837,16 +11085,20 @@ def main(argv):
     so tests can call it directly)."""
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "qrcode":
-        return cmd_qrcode()
+        with _verify_pin_flag("--verify-pin" in argv[2:]):
+            return cmd_qrcode()
     if cmd == "login":
         if len(argv) >= 3 and argv[2] == "--new":
+            rest = [a for a in argv[3:] if a != "--verify-pin"]
             wait = 300
-            if len(argv) > 3:
-                wait = _int_arg(argv[3], "ilink.py login --new [wait_secs]",
+            if rest:
+                wait = _int_arg(rest[0],
+                                "ilink.py login --new [wait_secs] [--verify-pin]",
                                 min_value=0)
                 if wait is None:
                     return 2
-            return cmd_login_new(wait)
+            with _verify_pin_flag(len(rest) != len(argv[3:])):
+                return cmd_login_new(wait)
         if not _need(argv, 3, "ilink.py login <qrcode> [wait_secs]"):
             return 2
         if len(argv) > 3:

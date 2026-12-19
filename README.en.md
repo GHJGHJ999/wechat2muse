@@ -161,6 +161,14 @@ keeps a stranger from talking their way onto the allowlist.
   itself — no worker woken, no tokens spent, so the channel can be checked
   while Muse is busy or down (off by default; see section "1.5" below and
   "Known limitations")
+- **No stall on a dead address (1.5)** — a new connection used to try a
+  host's addresses one after another and give each the whole request
+  timeout (40 s for a poll or a send), so a single dead address held a
+  message up that long. Connecting is now bounded (10 s,
+  `ILINK_CONNECT_TIMEOUT`) and a name with several addresses is raced the
+  RFC 8305 way — the next address starts after 250 ms, or at once when the
+  previous one failed, and the first to answer wins. Connections already
+  open are untouched; `ILINK_CONNECT_HEDGE=0` brings the old behaviour back
 - **Human-like replies, polished** — replies read like a human texting:
   long sentences are broken into short ones, conclusion first, then
   detail, in plain words with no template phrasing; content that
@@ -322,6 +330,7 @@ used for later calls (domain-allowlisted); `-14` counts in any of `ret` /
 
 ```bash
 python3 ilink.py login --new         # one command: print the QR image path, then wait for the scan (works on a pipe)
+python3 ilink.py login --new --verify-pin   # same, but ask the server to require the phone PIN (also on `qrcode`)
 python3 ilink.py login-pin <digits>  # when the phone shows digits: hand them to the waiting login
 python3 ilink.py reply <owner_id> --key <message_id> <<'EOF'   # answer in one go: several bubbles, text + media
 first part
@@ -343,6 +352,9 @@ python3 ilink.py health              # now also prints api: / features: / QR log
 | `ILINK_NOTIFY_LIFECYCLE` | off | `1` makes the daemon send `notifystart` / `notifystop` |
 | `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | seconds between queue checks / marker refreshes of a warm worker |
 | `ILINK_CLIENT_IDENTITY` | on | `0` restores the pre-1.5 wire format |
+| `ILINK_LOGIN_VERIFY_PIN` | off | `1` asks the server to require the phone PIN at login (the official client's `verifyPin`); WeChat has announced it will require the PIN when binding |
+| `ILINK_CONNECT_TIMEOUT` | 10 | seconds a new connection may take to connect (TCP, and TLS for https), 1–60; the request keeps its own timeout |
+| `ILINK_CONNECT_HEDGE` | on | `0` goes back to connecting address by address with the whole request timeout |
 
 **The plain truth**: all of 1.5's new wire behaviour was tested **against a
 scripted fake server only — never the real iLink server**. Official behaviour
@@ -350,10 +362,11 @@ was implemented from Tencent's documentation and source; how the server
 reacts to text over 4000 characters, to `notifystart` / `notifystop` and to a
 refreshed "typing…" is only knowable on a real device. The end of
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) has a six-step device checklist, and
-every item has an off switch. On testing: the full suite (1,385 tests) passes
+every item has an off switch. On testing: the full suite (1,474 tests) passes
 on Python 3.10 through 3.13; each new feature was also mutation-tested (over
-300 defects injected into `ilink.py`, each confirmed to fail at least one
-test); and the differential harness described under "How it was verified" now
+390 defects injected into `ilink.py`; every one that changes behaviour was
+confirmed to fail at least one test, the equivalent ones were picked out by
+hand); and the differential harness described under "How it was verified" now
 compares request headers too and was run against both the original 1.3.3 and
 1.4.0, with the client identity on and with `ILINK_CLIENT_IDENTITY=0` — in the
 second run the old wire format is back, and a deliberately leaking switch

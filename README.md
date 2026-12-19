@@ -122,6 +122,12 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
   队列（原来最慢 5 秒）；可选的 `/ping`、`/status`、`/help`、`/echo`
   由桥自己回答，不唤醒 Muse、不花 token，分身忙或挂了也能探活
   （默认关闭，见下面「1.5」一节和「已知限制」）
+- **不再被失效地址拖住（1.5）** — 新建连接原来是把域名的地址一个接一个地试，
+  每个都给满整条请求的超时（拉取、发送是 40 秒），一个失效地址就能让一条
+  消息多等这么久。现在建连阶段单独设上限（10 秒，`ILINK_CONNECT_TIMEOUT`），
+  一个域名有多个地址时按 RFC 8305 的方式竞速——250 毫秒后启动下一个地址，
+  前一个失败就立刻启动，谁先通就用谁。已经建好的连接不受影响；
+  `ILINK_CONNECT_HEDGE=0` 还原旧行为
 - **打磨拟人化的回复** — 回复先像人打字：长句拆成短句，先给结论
   再说细节，说大白话、不用模板套话；内容自然分段时拆成 2~3 个短
   气泡（先接一句、再说正事、最后问一句），不把一句话硬切成两半；
@@ -257,6 +263,7 @@ home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
 
 ```bash
 python3 ilink.py login --new         # 一条命令：打印二维码图片路径，然后等扫码（管道里也能用）
+python3 ilink.py login --new --verify-pin   # 同上，但要求服务端强制校验手机上的 PIN（`qrcode` 也支持）
 python3 ilink.py login-pin <数字>     # 手机上弹出验证码时，回填给正在等待的 login
 python3 ilink.py reply <owner_id> --key <message_id> <<'EOF'   # 一次回完：多气泡、图文混发
 第一段
@@ -278,13 +285,17 @@ python3 ilink.py health              # 多了 api: / features: / QR login: 三�
 | `ILINK_NOTIFY_LIFECYCLE` | 关 | `1` 让 daemon 启停时发 `notifystart` / `notifystop` |
 | `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | 守候 worker 查队列的间隔 / 刷心跳的间隔（秒） |
 | `ILINK_CLIENT_IDENTITY` | 开 | `0` 还原 1.5 之前的线格式 |
+| `ILINK_LOGIN_VERIFY_PIN` | 关 | `1` 要求服务端在登录时强制校验手机上的 PIN（对应官方客户端的 `verifyPin`）；微信已预告绑定时将要求输入 PIN |
+| `ILINK_CONNECT_TIMEOUT` | 10 | 新建连接允许花在建连上的秒数（TCP，https 还含 TLS），1–60；请求本身的超时不变 |
+| `ILINK_CONNECT_HEDGE` | 开 | `0` 回到一个地址一个地址地试、每个给满整条请求超时的旧做法 |
 
 **老实话**：1.5 新增的全部线上行为，**只对着脚本化的假服务器测过，没有连过真实
 iLink 服务器**。官方行为是对照腾讯插件的文档与源码实现的；服务端对超过 4000 字的
 文本、`notifystart` / `notifystop`、续期的“正在输入”实际怎么反应，要真机才知道。
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 末尾有一份 6 步真机验收清单，每一项都有关闭
-开关。测试方面：全套 1385 个用例在 Python 3.10 到 3.13 上全部通过；每个新功能另做了
-变异测试（在 `ilink.py` 里人为注入 300 多处缺陷，逐个确认至少有一个测试会失败）；
+开关。测试方面：全套 1474 个用例在 Python 3.10 到 3.13 上全部通过；每个新功能另做了
+变异测试（在 `ilink.py` 里人为注入 390 多处缺陷；凡是会改变行为的，逐个确认至少有一个
+测试会失败，等价的变异体则人工甄别）；
 下面「怎么验证的」里的差分测试这次连请求头也一并比对，分别对原版 1.3.3 和 1.4.0 各跑了
 两遍——开着客户端标识、以及 `ILINK_CLIENT_IDENTITY=0`。第二遍里旧线格式确实回来了，
 而故意弄坏开关的副本会让这一遍变红。崩溃测试（`bench/chaos.py`）也在 1.5 的树上重跑了一遍，

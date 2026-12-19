@@ -150,6 +150,173 @@ class FetchQrcode(LoginCase):
         self.assertEqual(len(self.calls), 1)
 
 
+class VerifyPin(LoginCase):
+    """ILINK_LOGIN_VERIFY_PIN: ask for the phone PIN up front, as the official
+    client's `verifyPin` does — the QR request then carries
+    bot_spam_business_data = base64('{"verify_pin":1}')."""
+
+    DATA = "eyJ2ZXJpZnlfcGluIjoxfQ=="   # the value the official release notes give
+
+    def fetch(self, env=None):
+        self.qrcodes = [{"qrcode": "Q1", "qrcode_img_content": ""}]
+        with mock.patch.dict(os.environ, env or {}):
+            if env is None:
+                os.environ.pop("ILINK_LOGIN_VERIFY_PIN", None)
+            return ilink._fetch_qrcode()
+
+    def test_the_constant_is_the_documented_value_and_decodes_back(self):
+        import base64
+        self.assertEqual(ilink._VERIFY_PIN_BUSINESS_DATA, self.DATA)
+        self.assertEqual(json.loads(base64.b64decode(self.DATA)), {"verify_pin": 1})
+        self.assertEqual(base64.b64decode(self.DATA), b'{"verify_pin":1}')
+
+    def test_off_by_default_nothing_is_added(self):
+        self.fetch()
+        self.assertEqual(self.calls[0].body, {"local_token_list": []})
+
+    def test_the_words_that_switch_it_on(self):
+        for word in ("1", "true", "TRUE", "yes", "on", " On ", "1\n"):
+            with self.subTest(word=word):
+                self.calls.clear()
+                self.fetch({"ILINK_LOGIN_VERIFY_PIN": word})
+                self.assertEqual(self.calls[0].body,
+                                 {"local_token_list": [],
+                                  "bot_spam_business_data": self.DATA})
+
+    def test_other_words_leave_it_off(self):
+        for word in ("", " ", "0", "false", "no", "off", "2", "enable", "yes please"):
+            with self.subTest(word=word):
+                self.calls.clear()
+                self.fetch({"ILINK_LOGIN_VERIFY_PIN": word})
+                self.assertEqual(self.calls[0].body, {"local_token_list": []})
+
+    def test_still_a_post_to_the_same_endpoint_without_a_token(self):
+        # (a saved login must not leak into the request for a new one)
+        self.write_json("session.json", {"bot_token": "tok-old"})
+        self.fetch({"ILINK_LOGIN_VERIFY_PIN": "1"})
+        c = self.calls[0]
+        self.assertEqual((c.method, c.path),
+                         ("POST", "ilink/bot/get_bot_qrcode?bot_type=3"))
+        self.assertIsNone(c.token)
+
+    def test_a_refused_post_is_not_papered_over_with_a_plain_get(self):
+        # The GET cannot carry the request: a code that quietly lacked the PIN
+        # check would be a downgrade of the check that was asked for.
+        self.script = [urllib.error.HTTPError("u", 405, "Method Not Allowed", {}, None)]
+        with mock.patch.dict(os.environ, {"ILINK_LOGIN_VERIFY_PIN": "1"}):
+            with self.assertRaises(urllib.error.HTTPError):
+                ilink._fetch_qrcode()
+        self.assertEqual([c.method for c in self.calls], ["POST"])
+
+    def test_an_answer_without_a_code_is_not_retried_as_a_get_either(self):
+        self.script = [{"ret": -1, "errmsg": "bad method"}]
+        with mock.patch.dict(os.environ, {"ILINK_LOGIN_VERIFY_PIN": "1"}):
+            data = ilink._fetch_qrcode()
+        self.assertEqual(data, {"ret": -1, "errmsg": "bad method"})
+        self.assertEqual([c.method for c in self.calls], ["POST"])
+        with self.assertRaises(ValueError):          # the caller's clean QR_FAILED
+            ilink._print_qrcode(data)
+
+    def test_the_default_still_falls_back_to_get(self):
+        self.script = [urllib.error.HTTPError("u", 405, "Method Not Allowed", {}, None),
+                       {"qrcode": "Q2", "qrcode_img_content": ""}]
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ILINK_LOGIN_VERIFY_PIN", None)
+            self.assertEqual(ilink._fetch_qrcode()["qrcode"], "Q2")
+        self.assertEqual([c.method for c in self.calls], ["POST", "GET"])
+
+    def test_a_refreshed_code_asks_for_the_pin_too(self):
+        self.qrcodes = [{"qrcode": "QR-A-0000000000", "qrcode_img_content": ""},
+                        {"qrcode": "QR-B-1111111111", "qrcode_img_content": ""}]
+        self.statuses = [{"status": "expired"}, dict(self.CONFIRMED)]
+        with mock.patch.dict(os.environ, {"ILINK_LOGIN_VERIFY_PIN": "1"}):
+            rc, out, _ = self.run_cmd(ilink.cmd_login_new, 10)
+        self.assertEqual(rc, 0, out)
+        bodies = [c.body for c in self.calls if "get_bot_qrcode" in c.path]
+        self.assertEqual(len(bodies), 2)
+        for body in bodies:
+            self.assertEqual(body["bot_spam_business_data"], self.DATA)
+
+    def test_the_answering_side_does_not_depend_on_the_switch(self):
+        # need_verifycode is answered whether or not the PIN was forced
+        def asks(call):
+            if "verify_code=482913" in call.path:
+                return {"status": "scaned"}
+            self.asked.append(1)
+            return {"status": "need_verifycode"}
+        self.qrcodes = [{"qrcode": "QR-A-0000000000", "qrcode_img_content": ""}]
+        self.statuses = [{"status": "scaned"}, asks, asks, dict(self.CONFIRMED)]
+        with mock.patch.dict(os.environ, {"ILINK_LOGIN_VERIFY_PIN": "1"}), \
+                self.late_pin("482913"):
+            rc, out, _ = self.run_cmd(ilink.cmd_login_new, 10)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LOGIN_PIN_ACCEPTED", out)
+        self.assertNotIn("482913", out)
+
+
+class VerifyPinCli(BridgeCase):
+    """`--verify-pin` on `qrcode` and `login --new` forces the request for
+    that command only, and puts the environment back afterwards."""
+
+    VAR = "ILINK_LOGIN_VERIFY_PIN"
+
+    def dispatch(self, *argv, env=None):
+        seen = []
+
+        def spy(name):
+            return lambda *a: seen.append((name, *a, os.environ.get(self.VAR))) or 0
+        with mock.patch.dict(os.environ, env or {}), \
+                mock.patch.object(ilink, "cmd_qrcode", spy("qrcode")), \
+                mock.patch.object(ilink, "cmd_login_new", spy("new")):
+            if env is None:
+                os.environ.pop(self.VAR, None)
+            rc, _out, err = self.run_cmd(ilink.main, ["ilink.py", *argv])
+            after = os.environ.get(self.VAR)
+        return rc, seen, err, after
+
+    def test_qrcode_flag_is_on_during_the_command_and_gone_after(self):
+        rc, seen, _err, after = self.dispatch("qrcode", "--verify-pin")
+        self.assertEqual((rc, seen, after), (0, [("qrcode", "1")], None))
+
+    def test_qrcode_without_the_flag_is_untouched(self):
+        rc, seen, _err, after = self.dispatch("qrcode")
+        self.assertEqual((rc, seen, after), (0, [("qrcode", None)], None))
+
+    def test_login_new_flag_in_any_position(self):
+        for args, wait in ((("--new", "--verify-pin"), 300),
+                           (("--new", "--verify-pin", "7"), 7),
+                           (("--new", "7", "--verify-pin"), 7)):
+            with self.subTest(args=args):
+                rc, seen, _err, after = self.dispatch("login", *args)
+                self.assertEqual((rc, seen, after), (0, [("new", wait, "1")], None))
+
+    def test_login_new_without_the_flag_is_untouched(self):
+        rc, seen, _err, after = self.dispatch("login", "--new", "7")
+        self.assertEqual((rc, seen, after), (0, [("new", 7, None)], None))
+
+    def test_a_value_set_in_the_environment_is_restored_not_deleted(self):
+        for before in ("0", "on", ""):
+            with self.subTest(before=before):
+                rc, seen, _err, after = self.dispatch(
+                    "login", "--new", "--verify-pin", env={self.VAR: before})
+                self.assertEqual((rc, seen[0][-1], after), (0, "1", before))
+
+    def test_the_flag_does_not_count_as_the_wait(self):
+        rc, seen, err, after = self.dispatch("login", "--new", "--verify-pin", "x")
+        self.assertEqual((rc, seen, after), (2, [], None))
+        self.assertIn("usage: ilink.py login --new [wait_secs] [--verify-pin]", err)
+
+    def test_the_environment_is_restored_when_the_command_raises(self):
+        def boom(*_a):
+            raise RuntimeError("boom")
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(ilink, "cmd_qrcode", boom):
+            os.environ.pop(self.VAR, None)
+            with self.assertRaises(RuntimeError):
+                ilink.main(["ilink.py", "qrcode", "--verify-pin"])
+            self.assertNotIn(self.VAR, os.environ)
+
+
 class Confirmed(LoginCase):
     def test_ids_are_saved(self):
         self.statuses = [dict(self.CONFIRMED)]

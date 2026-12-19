@@ -34,6 +34,11 @@ inside the process, so this works when your shell's output is a pipe.
 id only on an interactive terminal; on a pipe it prints a prefix, which
 `login` cannot use.)
 
+`login --new --verify-pin` (or `ILINK_LOGIN_VERIFY_PIN=1`, which also
+covers the refreshed QR codes) asks the server to require the phone PIN
+even when it would not. Use it to rehearse the PIN step below: WeChat has
+announced that binding will require it.
+
 While it waits, the output can say:
 
 - `LOGIN_PIN_REQUIRED` — the phone shows a few digits to confirm the
@@ -243,6 +248,14 @@ atomic `mv`. When woken, handle the batch under this contract:
   to bullets with literal `[ ]` / `[x]`), image syntax (only the alt
   text survives — send pictures with `send-image` instead), or `$...$`
   formulas (the delimiters are stripped and the content shows as-is).
+  Two cautions from Tencent's own client: it strips `*…*` / `_…_`
+  emphasis markers around Chinese text and the markers of `#####` /
+  `######` headings before sending, and italics in Chinese were never
+  confirmed to show on the phone (the README's live tests used English).
+  In Chinese text prefer **bold** for emphasis and keep headings to H1–H4.
+  (The bridge does not copy that filter: it would also eat the
+  underscores of `snake_case` names inside a Chinese sentence. It sends
+  your Markdown as written.)
 - The script already lit the "typing…" indicator on arrival. With the
   resident daemon (hybrid mode) the bridge keeps it lit by itself: a
   refresh every 5 seconds (`ILINK_TYPING_KEEPALIVE`, clamped 2–60; `0` or
