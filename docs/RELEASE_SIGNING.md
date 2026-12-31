@@ -30,7 +30,7 @@ and publishes the assets plus the `<name> sha256:` lines that
    password manager; do not use your personal everyday key):
 
    ```bash
-   gpg --batch --quick-generate-key \
+   gpg --batch --passphrase '' --quick-generate-key \
      "wechat2muse Release <owner@example.com>" ed25519 sign never
    gpg --armor --export-secret-keys "wechat2muse Release" > release-key.asc
    gpg --armor --export "wechat2muse Release" > release-pubkey.asc
