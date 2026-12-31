@@ -4834,9 +4834,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-# Module-level opener for api(): same default handlers as urlopen,
-# except redirects are refused outright (see _NoRedirectHandler).
-_API_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+# Opener for api(): same default handlers as urlopen, except redirects are
+# refused outright (see _NoRedirectHandler). Built on first use, not at import:
+# building it creates the default TLS context (the CA bundle is parsed, about
+# 1.5 ms in every CLI process), and only the legacy path below needs it.
+def _api_opener():
+    opener = globals().get("_API_OPENER")
+    if opener is None:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        globals()["_API_OPENER"] = opener
+    return opener
+
+
+def __getattr__(name):
+    # PEP 562: `ilink._API_OPENER` (tests and tooling) still resolves, built on
+    # first access, like the internal callers.
+    if name == "_API_OPENER":
+        return _api_opener()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def api(method, path, body=None, token=None, timeout=40, base_url=None):
@@ -4855,7 +4870,7 @@ def api(method, path, body=None, token=None, timeout=40, base_url=None):
         req = urllib.request.Request(url, data=data, headers=hdrs,
                                      method=method)
         # Legacy path: same handlers as urlopen, redirects refused (#21).
-        with _API_OPENER.open(req, timeout=timeout) as r:
+        with _api_opener().open(req, timeout=timeout) as r:
             return _loads_server_json(r.read())
 
 
@@ -5214,10 +5229,10 @@ def _follow_login_redirect(redirect):
                     redirect, allowed_hosts=("ilinkai.weixin.qq.com",)):
                 return {}
             req = urllib.request.Request(redirect, method="GET")
-            # An iLink API call like any other: _API_OPENER refuses a
+            # An iLink API call like any other: _api_opener() refuses a
             # redirect (issue #21). Plain urlopen would follow a 3xx to any
             # host and parse that host's reply as login state.
-            with _API_OPENER.open(req, timeout=35) as resp:
+            with _api_opener().open(req, timeout=35) as resp:
                 return json.loads(resp.read().decode())
         return api("GET", redirect, timeout=35)
     except Exception:
