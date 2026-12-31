@@ -245,6 +245,15 @@ agent shell 拉起 daemon（nohup 后台进程）+ 分发器每轮幂等启动�
 （见 issue #25；`ilink-daemon-off` 可暂停 keeper 恢复 systemd unit，
 避免两套打架）。
 
+**功能开关与配置漂移**：systemd unit 同样不继承 hook 定义的环境变量。
+hook 定义里开的 `ILINK_*` 功能开关（`ILINK_INSTANT_COMMANDS`、
+`ILINK_NOTIFY_LIFECYCLE`、`ILINK_TYPING_KEEPALIVE`/`ILINK_TYPING_MAX_SECS`、
+`ILINK_REPLY_TEXT_LIMIT`、`ILINK_CLIENT_IDENTITY`）必须原样抄进 unit
+的 `Environment=`（模板里有注释示例），否则切到 daemon 后功能会悄悄
+回落到默认值。hook 与 daemon 各自把实际解析出的开关记进状态目录，
+`ilink.py health` 对照 hook 定义、daemon 与当前进程，不一致时打
+`feature config drift` 警告（退出码 1）。
+
 细节见 `examples/muse-hook/README.md` 与 `AGENTS.md` §2、§2.5、§4。
 
 ## 1.5：更像官方客户端，也更适合和 Muse 聊天

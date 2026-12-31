@@ -161,7 +161,11 @@ bridge-only mechanisms that existed before 1.5 and are unchanged.
 
 `ilink.py health` prints what the switches resolve to (`features:`), the host
 calls go to (`api:`), and whether the account that scanned the QR code is an
-owner (`QR login:`). None of the three changes the verdict.
+owner (`QR login:`). When the hook definition or the resident daemon has
+recorded its own feature snapshot, health also prints `hook features:` /
+`daemon features:`; a mismatch between them or against the `features:` line is
+reported as `feature config drift` (WARN, exit 1). The three informational
+lines above never change the verdict.
 
 ## 5. Evidence, and its limits
 

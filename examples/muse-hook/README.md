@@ -78,7 +78,7 @@
 
 - **共享驱动锁**：本脚本每轮在单实例锁之外，还会非阻塞尝试状态目录下的 `ilink-driver.lock`；拿不到说明 `daemon.py` 在跑，本轮安静退出（不 touch 心跳、不 poll、不 wake）。反过来，`daemon.py` 启动时若本脚本的心跳新鲜也会拒绝启动。先跑起来的驱动赢，后到的让路——“hook 与 daemon 二选一”不再只是一句文档。
 - **两把锁分工不同**：`ilink-watch.lock` 防 hook 自己重叠，`ilink-driver.lock` 防 hook 与 daemon 互抢；两个驱动必须指向同一个状态目录，锁才共享。
-- **Hybrid（`ilink.py daemon` + 本脚本分工）**：hook 调度会被压住的环境可以让 daemon 常驻轮询——daemon 只做轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息；此外它还会续亮 typing，并且只在开启时才自己回 `/ping` `/status` `/help` `/echo`、发 `notifystart` / `notifystop`，见 `docs/PROTOCOL.md`），本脚本见 daemon 心跳新鲜（<60 秒）就跳过拉消息、只干唤醒/告警/自检；daemon 死了（锁空闲）本轮自动接管拉消息；daemon 占着锁但心跳过期时只告警 `daemon_stale`、不接管。daemon 的启动门禁只有锁（没有 hook 心跳门禁）。keeper（`ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起服务，pending 积压超 60 秒无人认领、且无 warm worker 时经 cron 输出告警。回滚就是停 daemon（`systemctl stop ilink-daemon`）+ 撤分发器，本脚本下一轮自动恢复拉消息。
+- **Hybrid（`ilink.py daemon` + 本脚本分工）**：hook 调度会被压住的环境可以让 daemon 常驻轮询——daemon 只做轮询、落盘、点亮 typing、提交游标（不唤醒 worker、不回消息；此外它还会续亮 typing，并且只在开启时才自己回 `/ping` `/status` `/help` `/echo`、发 `notifystart` / `notifystop`，见 `docs/PROTOCOL.md`），本脚本见 daemon 心跳新鲜（<60 秒）就跳过拉消息、只干唤醒/告警/自检；daemon 死了（锁空闲）本轮自动接管拉消息；daemon 占着锁但心跳过期时只告警 `daemon_stale`、不接管。daemon 的启动门禁只有锁（没有 hook 心跳门禁）。keeper（`ilink-keeper.sh`，由分发器每轮调用）补最后两块：unit 丢了从 home 备份恢复并拉起服务，pending 积压超 60 秒无人认领、且无 warm worker 时经 cron 输出告警。回滚就是停 daemon（`systemctl stop ilink-daemon`）+ 撤分发器，本脚本下一轮自动恢复拉消息。systemd unit 不继承 hook 定义的环境变量：hook 定义里开的 `ILINK_*` 开关要同样写进 unit，hook 与 daemon 各自记下实际开关，`ilink.py health` 发现不一致会报 `feature config drift`。
 - **维护任务分发（`ilink-dispatch.sh`，cron 每 2 分钟）**：桥的 8 个
   维护定时任务（keeper、pending 看门狗、warm-typing、存活看门狗、
   提醒巡查、快照、事件合并、chatlog 轮转）并成一个 cron 入口，本脚本

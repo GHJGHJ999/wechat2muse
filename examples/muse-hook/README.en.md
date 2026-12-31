@@ -103,7 +103,10 @@ WeChat user ──message──> iLink server
   missing unit from the home backup and alerts when a batch sits
   unclaimed over 60 seconds. Rollback is just
   `systemctl stop ilink-daemon` + remove the dispatcher — this
-  script resumes polling on its next run.
+  script resumes polling on its next run. The systemd unit does not
+  inherit the hook definition's environment: repeat any `ILINK_*`
+  switches there; both drivers record what they resolved and
+  `ilink.py health` warns `feature config drift` when they differ.
 
 The hooks start the ilink.py that `ILINK_CLIENT` points to through runpy. The file name must be letters, digits and underscores followed by `.py` (such as `ilink.py`); then CPython caches its bytecode and skips the per-call compile. Other file names still run as scripts. The meaning of `ILINK_CLIENT` is unchanged (a path to ilink.py).
 

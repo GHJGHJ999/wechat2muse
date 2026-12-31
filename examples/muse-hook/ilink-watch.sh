@@ -149,6 +149,32 @@ DRY=${HATCH_HOOK_DRY_RUN:-0}
 
 now() { date '+%Y-%m-%d %H:%M:%S'; }
 
+# 配置漂移检查：把 hook 定义传给本轮脚本的 ILINK_* 功能开关原样记进
+# 状态目录（只这 6 个公开开关，不含任何凭证），供 ilink.py health 对照
+# 自己进程 / daemon 单元解析出的 features；不一致时 health 报 warning。
+# 每轮刷新时间戳，hook 停跑超过 5 分钟后 health 不再拿旧记录去比较。
+# dry-run 不写状态。
+FEATURES_HOOK=$STATE_DIR/ilink-hook-features.json
+record_hook_features() {
+  [ "$DRY" = "1" ] && return 0
+  local tmp="$FEATURES_HOOK.tmp.$$"
+  if jq -n --argjson ts "$NOW" \
+      --arg ci "${ILINK_CLIENT_IDENTITY-}" \
+      --arg ic "${ILINK_INSTANT_COMMANDS-}" \
+      --arg nl "${ILINK_NOTIFY_LIFECYCLE-}" \
+      --arg tk "${ILINK_TYPING_KEEPALIVE-}" \
+      --arg tm "${ILINK_TYPING_MAX_SECS-}" \
+      --arg rl "${ILINK_REPLY_TEXT_LIMIT-}" \
+      '{driver:"hook",ts:$ts,env:{ILINK_CLIENT_IDENTITY:$ci,ILINK_INSTANT_COMMANDS:$ic,ILINK_NOTIFY_LIFECYCLE:$nl,ILINK_TYPING_KEEPALIVE:$tk,ILINK_TYPING_MAX_SECS:$tm,ILINK_REPLY_TEXT_LIMIT:$rl}}' \
+      > "$tmp" 2>/dev/null; then
+    mv "$tmp" "$FEATURES_HOOK" 2>/dev/null || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
+  return 0
+}
+record_hook_features
+
 # 带时间戳的一行日志进 poll.log（脚本平时落痕的地方；dry-run 不写）
 log_line() {
   [ "$DRY" = "1" ] && return 0

@@ -283,7 +283,7 @@ atomic `mv`. When woken, handle the batch under this contract:
   `ilink-daemon.log`). `ilink.py notify start|stop` sends one by hand.
   Whether the server does anything with it is unverified; leave it off
   unless a deployment needs it.
-- Shared-context snapshot (cold start only): before composing, also read `~/hooks/state/shared-context.md` when it exists and is fresher than 6 hours — it carries recent main-chat decisions and open topics not yet in the long-term memory files. A missing, stale, or corrupt snapshot is silently skipped, and the batch proceeds as if there were none; if it contradicts the long-term memory files, the memory files win. Never re-read it while warm — your context is already current.
+- Shared-context snapshot (cold start only): before composing, also read `~/hooks/state/shared-context.md` when it exists and is fresher than 6 hours — freshness is the `updated_at:` header (ISO-8601), or, when that header is missing/unparseable, the file's mtime; the generator should always write `version:` and `updated_at:` near the top. It carries recent main-chat decisions and open topics not yet in the long-term memory files. A missing, stale, or corrupt snapshot is silently skipped, and the batch proceeds as if there were none; if it contradicts the long-term memory files, the memory files win. Never re-read it while warm — your context is already current.
 - Write-back events (end of batch): if this batch produced new facts the main chat should know (a decision the owner stated, a new status for an active project, a new open topic), append at most 3 lines to `~/hooks/state/memory-events.jsonl`, one JSON object per line: {"ts": "ISO time +08:00", "source": "wechat", "type": "decision|project_update|fact|pending", "content": "one-sentence fact", "ref": "the batch's first message_id", "status": "new"}. Only facts with a source message; no inferences, nothing already in the long-term memory files, no passwords/keys/tokens/codes. Trim the oldest lines when the file passes 200 lines.
 - Write-back merge is automatic (daily, main side): a daily job triages new events and appends the qualifying ones (decision / project_update / fact only, deduped by ref and content, trivia and pending reminders skipped, conflicts held as proposed) straight into the long-term memory file under a dedicated auto-merge section — append-only, with a backup taken first. The merge never edits or deletes existing lines.
 - Weekly memory hygiene (main side, once a week): re-read the auto-merge section of the long-term memory file and prune noise the automatic merge let through — one-off trivia that slipped in, stale facts superseded by newer ones, near-duplicate lines saying the same thing twice. Pruning only touches the auto-merge section; curated sections are edited only when a fact there is provably wrong or superseded, and then the correction is noted, not silently rewritten.
@@ -420,9 +420,19 @@ atomic `mv`. When woken, handle the batch under this contract:
   `reply` says `REPLY_SPLIT:<k> long text bubble(s) cut at 4000
   characters; <n> bubble(s) in all`. The pieces count toward the
   10-bubble limit (`REPLY_TOO_MANY` says so: shorten, merge, or send the
-  long part as a file). `ILINK_REPLY_TEXT_LIMIT` changes the limit
+  long part as a file).   `ILINK_REPLY_TEXT_LIMIT` changes the limit
   (500–20000). `send` and `proactive` never cut: they send exactly what
   they are given.
+- Feature config drift: the hook definition and the resident daemon
+  each record the feature switches they actually ran with
+  (`ilink-hook-features.json` / `ilink-daemon-features.json` in the
+  state dir). `ilink.py health` prints `hook features:` / `daemon
+  features:` when a live snapshot exists and compares them with its own
+  `features:` line; any mismatch (for example `ILINK_INSTANT_COMMANDS=1`
+  in the hook definition but missing from the systemd unit) is a
+  `feature config drift` warning and exit 1. A systemd unit does NOT
+  inherit the hook definition's environment — repeat every `ILINK_*`
+  switch there (the template lists them), then re-run health.
 - On `token_expired`, tell the user once that a re-scan is needed.
 - The script also runs a closed alert loop (see
   `examples/muse-hook/README.md`): an unfixed expiry is re-reported
@@ -471,7 +481,10 @@ runs it; it does not reimplement any subtask:
   state file means "everything is due once" — safe, because every
   subtask is idempotent (watchdog/keeper dedupe on their own state,
   merge only handles `status=new`, rotation only archives last month,
-  reminder rows flip to done when handled).
+  reminder rows flip to done when handled). The hourly context snapshot
+  must write `version:` and `updated_at: <ISO-8601>` in its header;
+  health warns when the header is missing/unparseable or the snapshot
+  is older than 12h (it falls back to mtime to show that it expired).
 - One round never blocks on a failed subtask: failures print
   `DISPATCH_FAIL <task>: exit=<code>` and the rest still run. Silence
   means everything is fine. A `flock` lock serializes rounds; a round
@@ -534,15 +547,19 @@ last poll error, with a 0/1/2 exit code:
 python3 ilink.py health            # add --offline to skip the live probe
 ```
 
-Besides the verdict, `health` prints up to three informational lines that
-never change it: `api:` (the host calls go to, and why when it is not the
+Besides the verdict, `health` prints informational lines that normally never
+change it: `api:` (the host calls go to, and why when it is not the
 default — `ILINK_BASE_URL`, the host the login returned, or a saved host
 that was refused), `features:` (what the opt-in and tunable switches
-resolve to: client identity, instant commands, notify lifecycle, typing
-keepalive, reply text limit) and `QR login:` (whether the account that
-scanned the QR code is one of the owners; the id is never printed).
-Check `features:` first when a command or the typing indicator seems not
-to work: those switches are off by default or clamped.
+resolve to in this process: client identity, instant commands, notify
+lifecycle, typing keepalive, reply text limit) and `QR login:` (whether
+the account that scanned the QR code is one of the owners; the id is never
+printed). When the hook definition or the resident daemon has left a live
+feature snapshot, `hook features:` / `daemon features:` lines show what
+they resolve to; a difference from `features:` (or between them) adds a
+`feature config drift` warning (exit 1). Check `features:` first when a
+command or the typing indicator seems not to work: those switches are off
+by default or clamped.
 
 For an end-to-end check (not just local state), run `ilink.py smoke-test`:
 it probes the token live, checks receive/ledger readiness, and — unless
