@@ -105,6 +105,8 @@ WeChat user ──message──> iLink server
   `systemctl stop ilink-daemon` + remove the dispatcher — this
   script resumes polling on its next run.
 
+The hooks start the ilink.py that `ILINK_CLIENT` points to through runpy. The file name must be letters, digits and underscores followed by `.py` (such as `ilink.py`); then CPython caches its bytecode and skips the per-call compile. Other file names still run as scripts. The meaning of `ILINK_CLIENT` is unchanged (a path to ilink.py).
+
 Paths in the script are parameterized (`ILINK_DATA_DIR`, `ILINK_HOOK_STATE_DIR`,
 `ILINK_CLIENT`; the legacy state-dir name `ILINK_HOOK_STATE` still works, and
 the default matches `ilink.py health`). `$HATCH_HOOK_RUNTIME` is provided by the Muse hook runtime;

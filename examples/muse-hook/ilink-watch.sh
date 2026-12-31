@@ -61,6 +61,21 @@ source "$HATCH_HOOK_RUNTIME"
 # Paths are parameterized for this public example. In production these point
 # at the bridge's data dir and the hook state dir.
 BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
+# --- bridge invocation (kept identical in ilink-watch.sh and ilink-dispatch.sh) ---
+# A script is recompiled on every run (60-80 ms for this 11k-line file); an
+# imported module keeps its bytecode in __pycache__. A plain ilink.py therefore
+# runs through runpy with sys.path[0] set to its own directory, the import path
+# a script run gets, so only the caching differs. ILINK_CLIENT keeps its meaning
+# (a path to ilink.py); any other file name runs as a script, as before.
+ILINK_BOOT='import runpy, sys; sys.path[0] = sys.argv.pop(1); runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)'
+_ilink_client=${ILINK_CLIENT:-$BRIDGE/ilink.py}
+_ilink_base=$(basename -- "$_ilink_client")
+if [[ "$_ilink_base" =~ ^[A-Za-z_][A-Za-z0-9_]*\.py$ && -f "$_ilink_client" ]]; then
+  ILINK_CMD=(python3 -c "$ILINK_BOOT" "$(dirname -- "$_ilink_client")" "${_ilink_base%.py}")
+else
+  ILINK_CMD=(python3 "$_ilink_client")
+fi
+# --- end bridge invocation ---
 # Canonical name/default match `ilink.py health` (ILINK_HOOK_STATE_DIR,
 # ~/hooks/state) — the two MUST agree or health inspects an empty dir.
 # ILINK_HOOK_STATE is the legacy name, still honored as an alias.
@@ -205,7 +220,7 @@ flush_commit_pending() {
     return 0
   fi
   payload=$(jq -c '.' "$COMMIT_PENDING")
-  if printf '%s' "$payload" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
+  if printf '%s' "$payload" | "${ILINK_CMD[@]}" commit >/dev/null 2>&1; then
     rm -f "$COMMIT_PENDING"
     log "retried pending commit OK"
     return 0
@@ -509,7 +524,7 @@ case "$vc_last" in ''|*[!0-9]*) vc_last=0 ;; esac
 if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
   aset vc_last "$NOW"
   if [ "$DRY" != "1" ]; then
-    (python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" version-check --notify >/dev/null 2>&1 &) || true
+    ("${ILINK_CMD[@]}" version-check --notify >/dev/null 2>&1 &) || true
   else
     silent "dry-run: would run version-check --notify"
   fi
@@ -754,10 +769,10 @@ if [ -s "$PENDING" ]; then
     owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
     sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
     if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
-      python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+      "${ILINK_CMD[@]}" typing "$sender" start >/dev/null 2>&1 || true
     fi
     if [ "$DRY" != "1" ]; then
-      python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
+      "${ILINK_CMD[@]}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
     fi
     if warm_alive; then
       log "warm worker on duty, $cnt pending left to it"
@@ -812,7 +827,7 @@ else
   # 是纯拉取（不推进游标、不记去重），超时只是本轮无结果、下轮重拉，
   # 但能防止病态媒体批次把队列拖住数十分钟（单实例锁会让后续轮次
   # 安静退出，队列实际停滞）。
-  out=$(timeout 120 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll 2>/dev/null || true)
+  out=$(timeout 120 "${ILINK_CMD[@]}" poll 2>/dev/null || true)
   NOW=$(date +%s)  # fix4 L-15: the poll above can take 35s+ and the
   # fetch-media after it minutes — every alert timestamp below must
   # use the current time, not the start-of-round sample.
@@ -965,7 +980,7 @@ else
         # re-fetch of the whole batch.
         printf '%s' "$commit_json" > "$ctmp" && sync "$ctmp" 2>/dev/null || true
         mv "$ctmp" "$COMMIT_PENDING" && sync "$STATE_DIR" 2>/dev/null || true
-        if printf '%s' "$commit_json" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
+        if printf '%s' "$commit_json" | "${ILINK_CMD[@]}" commit >/dev/null 2>&1; then
           rm -f "$COMMIT_PENDING"
         else
           echo "[$(now)] COMMIT_FAILED: payload kept in $COMMIT_PENDING, retried next round" >> "$POLLLOG"
@@ -989,7 +1004,7 @@ else
         owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
         sender=$(printf '%s' "$out" | jq -r '.msgs[0].from_user_id // empty' 2>/dev/null || true)
         if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
-          python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+          "${ILINK_CMD[@]}" typing "$sender" start >/dev/null 2>&1 || true
         fi
         do_commit
         # Media downloads run after landing + commit, never inside poll
@@ -998,7 +1013,7 @@ else
         # ambiguous "no media" entry. Best-effort; a failure leaves
         # the explicit pending/failed status for the worker.
         if [ "$DRY" != "1" ]; then
-          python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
+          "${ILINK_CMD[@]}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
         fi
         rec_extra=""
         if [ -n "$recovered" ]; then rec_extra=",\"recovered\":$recovered"; fi

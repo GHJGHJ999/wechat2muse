@@ -62,6 +62,21 @@ export TZ=Asia/Shanghai
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
 BRIDGE=${ILINK_BRIDGE_DIR:-$HOME/workspace/wechat-bridge}
+# --- bridge invocation (kept identical in ilink-watch.sh and ilink-dispatch.sh) ---
+# A script is recompiled on every run (60-80 ms for this 11k-line file); an
+# imported module keeps its bytecode in __pycache__. A plain ilink.py therefore
+# runs through runpy with sys.path[0] set to its own directory, the import path
+# a script run gets, so only the caching differs. ILINK_CLIENT keeps its meaning
+# (a path to ilink.py); any other file name runs as a script, as before.
+ILINK_BOOT='import runpy, sys; sys.path[0] = sys.argv.pop(1); runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)'
+_ilink_client=${ILINK_CLIENT:-$BRIDGE/ilink.py}
+_ilink_base=$(basename -- "$_ilink_client")
+if [[ "$_ilink_base" =~ ^[A-Za-z_][A-Za-z0-9_]*\.py$ && -f "$_ilink_client" ]]; then
+  ILINK_CMD=(python3 -c "$ILINK_BOOT" "$(dirname -- "$_ilink_client")" "${_ilink_base%.py}")
+else
+  ILINK_CMD=(python3 "$_ilink_client")
+fi
+# --- end bridge invocation ---
 STATE_FILE=${ILINK_DISPATCH_STATE_FILE:-$STATE_DIR/ilink-dispatch-state.json}
 LOCK_FILE=$STATE_DIR/ilink-dispatch.lock
 
@@ -69,8 +84,12 @@ LOCK_FILE=$STATE_DIR/ilink-dispatch.lock
 KEEPER_CMD=(${ILINK_DISPATCH_KEEPER_CMD:-bash "$(dirname "$0")/ilink-keeper.sh"})
 # shellcheck disable=SC2206
 PENDING_CMD=(${ILINK_DISPATCH_PENDING_WATCHDOG_CMD:-bash "$(dirname "$0")/ilink-pending-watchdog.sh"})
-# shellcheck disable=SC2206
-ILINK_PY=(${ILINK_DISPATCH_ILINK_PY:-python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}"})
+if [ -n "${ILINK_DISPATCH_ILINK_PY:-}" ]; then
+  # shellcheck disable=SC2206
+  ILINK_PY=(${ILINK_DISPATCH_ILINK_PY})
+else
+  ILINK_PY=("${ILINK_CMD[@]}")
+fi
 
 NOW=$(date +%s)
 mkdir -p "$STATE_DIR"

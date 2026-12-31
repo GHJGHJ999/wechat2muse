@@ -94,6 +94,8 @@
   `ilink.py`）；`update-to` 自 2026-12-16 起覆盖全部 5 个 hook 脚本，
   改了随 release 走更新即可。
 
+钩子经 runpy 启动 `ILINK_CLIENT` 指向的 ilink.py：文件名须是字母、数字、下划线加 `.py`（如 `ilink.py`），CPython 因此缓存字节码、省掉每次编译；其他文件名仍按脚本运行。`ILINK_CLIENT` 的含义不变（一个 ilink.py 路径）。
+
 脚本里的路径已参数化（`ILINK_DATA_DIR`、`ILINK_HOOK_STATE_DIR`、`ILINK_CLIENT`；
 状态目录旧变量名 `ILINK_HOOK_STATE` 仍兼容，默认值与 `ilink.py health` 一致），
 `$HATCH_HOOK_RUNTIME` 是 Muse hook 运行时提供的环境，非 Muse 环境请用

@@ -491,9 +491,14 @@ excuses invented:
   71 ms, on par). The algorithmic part went from "linear in the ledger" to
   constant, so the bigger the ledger the bigger the gain (15 k: 3.6×,
   100 k: 16×, 500 k: 73×), but at the 10–20 k keys typical in production the
-  ceiling is process start-up. Going further means a resident service or a
-  bytecode cache, which would break the "single file, replaced whole by
-  `update-to`" deployment contract, so it was not done.
+  ceiling is process start-up. The hooks (`ilink-watch.sh`, `ilink-dispatch.sh`)
+  now start the same single file through runpy, from the directory that
+  `ILINK_CLIENT` points to. CPython caches its bytecode, so the per-call compile
+  is gone. Start-up alone, for a command that exits at once (WSL): about 123 ms
+  as a script, about 59 ms from the hooks. The single file and the "replaced
+  whole by `update-to`" contract are unchanged. A manual `python3 ilink.py …`
+  still runs as a script and compiles each time. Going further means a resident
+  service.
 - **Durable commit (`poll` + `commit` ≈ 10 ms)**: one durable commit needs
   at least 3 fsyncs (staging → seen ids → cursor) at 1.2–3.5 ms each. Going
   lower means giving up "write to disk first, then advance the cursor" —
