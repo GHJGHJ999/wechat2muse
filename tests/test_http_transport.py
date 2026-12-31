@@ -55,6 +55,7 @@ DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-http-")
 STATE_DIR = tempfile.mkdtemp(prefix="ilink-test-http-state-")
 os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 try:

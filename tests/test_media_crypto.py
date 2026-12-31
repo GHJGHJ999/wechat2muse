@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 os.environ.setdefault("ILINK_DATA_DIR", tempfile.mkdtemp(prefix="ilink-test-mcrypto-"))
 os.environ.setdefault("ILINK_HOOK_STATE_DIR",
                       tempfile.mkdtemp(prefix="ilink-test-mcrypto-state-"))
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # noqa: E402
 from cryptography.hazmat.primitives.padding import PKCS7  # noqa: E402

@@ -38,6 +38,7 @@ os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
 # escape hatch. Mocked-transport tests below use an allowlisted
 # weixin.qq.com host instead, so they never depend on this flag.
 os.environ["ILINK_MEDIA_URL_ALLOW_LOOPBACK"] = "1"
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 KEY = bytes(range(16))

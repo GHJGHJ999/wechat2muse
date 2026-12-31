@@ -22,6 +22,8 @@ Usage:
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
   ilink.py reply <to> --key <id> [-|<text>...]  # one answer, several bubbles, ONE process (stdin: bubbles split by a `<<<bubble>>>` line, `<<<image:PATH>>>` for media); checks the queue, stops typing
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
+  ilink.py proactive-queue [status|flush|clear] [to_user_id]
+                               # inspect/flush/clear briefings queued while context_token was expired
   ilink.py typing <to> <start|stop>  # show/cancel the "typing..." indicator
   ilink.py notify <start|stop>  # tell the backend this client started/stopped (official lifecycle call; best effort)
   ilink.py warm-typing  # refresh cached typing tickets (no indicator shown)
@@ -67,6 +69,7 @@ import contextlib
 from datetime import datetime
 import errno
 import functools
+import hashlib
 import http.client
 import io
 import ipaddress
@@ -205,6 +208,18 @@ QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")  # msg_id -> quoted 
 QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")  # inter-process lock for cache read-modify-write
 QUOTE_CACHE_TTL = 30 * 86400  # quoted originals older than this are pruned on write (mirrors official text retention)
 QUOTE_CACHE_CAP = 10000  # entries kept; oldest pruned first on write (mirrors official per-account cap)
+# Proactive context_token expiry (protocol limit: ~1 day, refreshed only
+# by an inbound message). No protocol hack: these files and switches only
+# warn ahead of expiry and hold briefings until the next inbound message
+# refreshes the cached token, then send the merged issue once.
+CONTEXT_QUEUE_FILE = os.path.join(BRIDGE, "proactive_queue.json")  # to_user_id -> {items: [text], updated_at}
+CONTEXT_QUEUE_LOCK_FILE = os.path.join(BRIDGE, "proactive_queue.lock")
+CONTEXT_NOTICE_FILE = os.path.join(BRIDGE, "context_expiry_notice.json")  # throttles expiry warnings
+CONTEXT_TOKEN_TTL_DEFAULT_SECS = 86400  # production observation: ~1 day, not exact
+CONTEXT_WARN_BEFORE_DEFAULT_SECS = 3600  # warn one hour ahead by default
+CONTEXT_QUEUE_MAX_ITEMS = 20  # cap per recipient; oldest items trimmed first
+CONTEXT_QUEUE_MAX_CHARS = 12000  # cap per merged issue; oldest items trimmed first
+CONTEXT_NOTICE_REPEAT_SECS = 3600  # at most one warning per hour per recipient/state
 MEDIA_MAX_BYTES = 100 * 1024 * 1024  # media sends refuse above this size:
 # the protocol needs the whole file AES-encrypted and uploaded in one
 # POST, so a send reads the file fully into memory (plus ciphertext).
@@ -1175,7 +1190,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # release — a forgotten bump makes every deployment report itself
 # outdated forever, since the check compares this constant with the
 # latest release tag.
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
@@ -2840,8 +2855,8 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     # the ilink.py hash, and refusing them would break updates that
     # are otherwise verified. The notes and the code share one trust
     # anchor (the GitHub account) either way; see the publisher note
-    # in AGENTS.md — there is no signature yet (sigstore/GPG is a
-    # documented future direction, not implemented here).
+    # in AGENTS.md and docs/RELEASE_SIGNING.md for the optional
+    # detached GPG signature (`SHA256SUMS.asc`) and its verification.
     for kind, target, content in plan:
         if kind in HOOK_SCRIPT_FILES or kind == "AGENTS.md.new":
             label = kind if kind in HOOK_SCRIPT_FILES else "AGENTS.md"
@@ -6040,6 +6055,17 @@ def _poll_round():
         except Exception as e:
             print(f"CONTACTS_MERGE_FAILED:{type(e).__name__}: {e}",
                   file=sys.stderr)
+        # A refreshed context_token is the only legitimate trigger for
+        # flushing queued briefings; check the queue file first so a
+        # normal poll pays no extra work. Never let a flush failure
+        # kill the poll round — the queue stays for the next refresh.
+        if (_proactive_queue_enabled() and os.path.exists(CONTEXT_QUEUE_FILE)):
+            for from_id in contacts_updates:
+                try:
+                    _flush_proactive_queue(from_id)
+                except Exception as e:
+                    print(f"CONTEXT_QUEUE_FLUSH_ERROR:{type(e).__name__}: {e}",
+                          file=sys.stderr)
     # Async echo check (issue #8, item 3): confirm sent messages
     # against this round's echoes; never raises, never resends.
     _check_delivery_pending(echo_ids)
@@ -7355,6 +7381,441 @@ def _validate_send_text(text):
 _SEND_TEXT_WHY = {"SEND_TEXT_INVALID": "text that is not valid UTF-8"}
 
 
+# --- recipient allowlist (send / proactive / media send paths) --------------
+# Trust boundary: these commands can be invoked from cron jobs and hook
+# scripts, not just interactively from the owner's shell. Default policy is
+# deny-by-default: only the accounts bound in owner.json (@owners) are
+# allowed. ILINK_SEND_ALLOWLIST extends or narrows that set:
+#   unset / "@owners"   bound owner ids from owner.json (default)
+#   "id1,id2"           exactly those recipient ids (plus "@owners" if listed)
+#   "*"                 explicit opt-in to any recipient (insecure, for
+#                       legacy deployments that intentionally broadcast)
+# A refusal is audited as "refused" (never app_error, so it does not feed
+# the downlink-dead streak) and happens before the ledger, the queue and
+# the network are touched.
+_SEND_ALLOW_OWNERS = "@owners"
+
+
+def _send_allowlist():
+    """('ids', frozenset(allowed_ids)) or ('all', None) for '*'."""
+    raw = os.environ.get("ILINK_SEND_ALLOWLIST", "").strip()
+    if not raw or raw.lower() == _SEND_ALLOW_OWNERS:
+        try:
+            return "ids", frozenset(load_owner_ids())
+        except OwnerConfigError:
+            return "ids", frozenset()
+    ids = set()
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p == "*":
+            return "all", None
+        if p.lower() == _SEND_ALLOW_OWNERS:
+            try:
+                ids.update(load_owner_ids())
+            except OwnerConfigError:
+                pass
+        else:
+            ids.add(p)
+    return "ids", frozenset(ids)
+
+
+def _recipient_allowed(to_user_id):
+    mode, allowed = _send_allowlist()
+    if mode == "all":
+        return True
+    return bool(to_user_id) and to_user_id in allowed
+
+
+def _check_send_recipient(to_user_id, direction="send",
+                          code="SEND_RECIPIENT_DENIED"):
+    """Refuse an outbound send before any ledger/queue/network work.
+    Returns the refusal code when denied, else None."""
+    if _recipient_allowed(to_user_id):
+        return None
+    _audit_send(direction, to_user_id, None, "refused",
+                error="recipient_not_allowed")
+    print(f"{code}: recipient is not in ILINK_SEND_ALLOWLIST "
+          "(default: bound owners in owner.json)")
+    return code
+
+
+# --- context_token expiry: advance warning + merged proactive queue --------
+# context_token arrives with inbound messages and expires in roughly a day.
+# The protocol has no refresh endpoint; the only legitimate refresh is the
+# owner's next WeChat message. Instead of failing or dropping briefings while
+# the token is stale, we queue and merge them per recipient and flush the
+# merged issue automatically once poll sees a fresh context_token.
+
+def _env_switch(name, default=True):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "off", "false", "no", "disable",
+                                       "disabled")
+
+
+def _proactive_queue_enabled():
+    return _env_switch("ILINK_PROACTIVE_QUEUE", True)
+
+
+def _context_ttl_secs():
+    return _env_float("ILINK_CONTEXT_TOKEN_TTL",
+                      CONTEXT_TOKEN_TTL_DEFAULT_SECS, 1, 30 * 86400)
+
+
+def _context_warn_secs():
+    return min(_env_float("ILINK_CONTEXT_WARN_BEFORE",
+                          CONTEXT_WARN_BEFORE_DEFAULT_SECS, 0, 86400),
+               _context_ttl_secs())
+
+
+def _context_token_status(to_user_id, now=None):
+    """Local estimate of a cached context_token's age.
+
+    'unknown' when contacts.json has no updated_at (legacy deployments):
+    no warning is emitted from age alone, so server-confirmed expiry still
+    drives the queue. 'expiring' within ILINK_CONTEXT_WARN_BEFORE of TTL,
+    'expired' at or past TTL. Never raises on a corrupt contacts file.
+    """
+    ttl = _context_ttl_secs()
+    warn = _context_warn_secs()
+    if now is None:
+        now = time.time()
+    try:
+        entry = load_contacts().get(to_user_id) or {}
+        ctx = entry.get("context_token")
+        updated = entry.get("updated_at")
+        age = now - float(updated)
+    except (TypeError, ValueError, OSError, AttributeError):
+        return {"state": "unknown", "age": None, "remaining": None,
+                "ttl": ttl, "warn_before": warn}
+    if not ctx or updated is None:
+        return {"state": "unknown", "age": None, "remaining": None,
+                "ttl": ttl, "warn_before": warn}
+    if age < 0:  # clock skew: treat as just refreshed
+        age = 0
+    remaining = max(0.0, ttl - age)
+    if age >= ttl:
+        state = "expired"
+    elif remaining <= warn:
+        state = "expiring"
+    else:
+        state = "fresh"
+    return {"state": state, "age": age, "remaining": remaining,
+            "ttl": ttl, "warn_before": warn}
+
+
+def _note_context_warning(to_user_id, state):
+    """True when a warning should be printed (throttled to once per
+    CONTEXT_NOTICE_REPEAT_SECS per recipient and state)."""
+    now = int(time.time())
+    try:
+        try:
+            with open(CONTEXT_NOTICE_FILE, encoding="utf-8") as f:
+                notices = json.load(f)
+            if not isinstance(notices, dict):
+                notices = {}
+        except (OSError, ValueError):
+            notices = {}
+        key = str(to_user_id)
+        rec = notices.get(key) or {}
+        if (rec.get("state") == state
+                and now - int(rec.get("at") or 0) < CONTEXT_NOTICE_REPEAT_SECS):
+            return False
+        notices[key] = {"state": state, "at": now}
+        _atomic_write(CONTEXT_NOTICE_FILE, _json_writer(notices))
+    except Exception:
+        pass  # warning throttling is best-effort, never blocks a send
+    return True
+
+
+def _context_warning_text(to_user_id, status):
+    state = status["state"]
+    if state == "expired":
+        if status.get("age") is None:
+            return (f"CONTEXT_TOKEN_EXPIRED: context_token for "
+                    f"{to_user_id} was reported expired by the server "
+                    f"(local age unknown, TTL ~{int(status['ttl'])}s); "
+                    "briefings are queued and merged until the next inbound "
+                    "WeChat message refreshes it")
+        return (f"CONTEXT_TOKEN_EXPIRED: cached context_token for "
+                f"{to_user_id} is ~{int(status['age'])}s old (TTL ~"
+                f"{int(status['ttl'])}s); briefings are queued and merged "
+                "until the next inbound WeChat message refreshes it")
+    if state == "expiring":
+        return (f"CONTEXT_TOKEN_EXPIRING: cached context_token for "
+                f"{to_user_id} expires in ~{int(status['remaining'])}s; "
+                "send a WeChat message to refresh it (queued briefings "
+                "will be sent automatically after that)")
+    return None
+
+
+def _emit_context_warning(to_user_id, status):
+    if status["state"] not in ("expired", "expiring"):
+        return False
+    if not _note_context_warning(to_user_id, status["state"]):
+        return False
+    text = _context_warning_text(to_user_id, status)
+    if text:
+        print(text, file=sys.stderr, flush=True)
+    return True
+
+
+def _is_context_token_expiry_response(data):
+    """Server signature of an expired cached context_token: ret == -2 or
+    'prepare failed', code 0, errcode 0 and no message_id. Distinct from a
+    permanent application error (non-zero errcode/code) or a delivered
+    message."""
+    if not isinstance(data, dict) or data.get("message_id"):
+        return False
+    if data.get("code", 0) not in (0, "0", None):
+        return False
+    if _num(data.get("errcode")) not in (None, 0):
+        return False
+    return (data.get("ret") == -2
+            or "prepare failed" in str(data.get("errmsg", "")).lower())
+
+
+def _expired_server_status():
+    """Explicit expired status for a server-confirmed expiry, even when the
+    local contact age estimate is still fresh (or unknown)."""
+    return {"state": "expired", "age": None, "remaining": 0,
+            "ttl": _context_ttl_secs(), "warn_before": _context_warn_secs()}
+
+
+_context_queue_lock_state = threading.local()
+
+
+@contextlib.contextmanager
+def _context_queue_lock():
+    """Short inter-process flock for queue read-modify-write. Never held
+    across a network call, so a slow send cannot block other callers."""
+    state = _context_queue_lock_state
+    if getattr(state, "depth", 0) > 0:
+        state.depth += 1
+        try:
+            yield
+        finally:
+            state.depth -= 1
+        return
+    fd = None
+    if fcntl is not None:
+        try:
+            fd = os.open(CONTEXT_QUEUE_LOCK_FILE,
+                         os.O_CREAT | os.O_RDWR, 0o600)
+            if not _flock_with_timeout(fd):
+                print("LOCK_TIMEOUT:proactive_queue", file=sys.stderr,
+                      flush=True)
+                os.close(fd)
+                raise TimeoutError("LOCK_TIMEOUT:proactive_queue")
+        except TimeoutError:
+            raise
+        except Exception:
+            if fd is not None:
+                os.close(fd)
+            raise
+    state.depth = 1
+    try:
+        yield
+    finally:
+        state.depth = 0
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _load_proactive_queue_unlocked():
+    try:
+        with open(CONTEXT_QUEUE_FILE, encoding="utf-8") as f:
+            q = json.load(f)
+        return q if isinstance(q, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _load_proactive_queue():
+    with _context_queue_lock():
+        return _load_proactive_queue_unlocked()
+
+
+def _merge_queued_items(items):
+    return "\n\n".join(str(i) for i in items if str(i).strip())
+
+
+def _save_proactive_queue_unlocked(q):
+    # Contains message text: 0600 (the _atomic_write default), no fsync
+    # storm outside the lock.
+    _atomic_write(CONTEXT_QUEUE_FILE, _json_writer(q))
+
+
+def _queue_proactive(to_user_id, text):
+    """Merge one briefing into the recipient's pending issue. Returns the
+    number of items retained, or None when queueing is disabled. Oldest
+    items are trimmed only when an item or char cap would be exceeded."""
+    if not _proactive_queue_enabled():
+        return None
+    now = int(time.time())
+    trimmed = 0
+    with _context_queue_lock():
+        q = _load_proactive_queue_unlocked()
+        ent = q.get(to_user_id) or {}
+        items = [str(i) for i in (ent.get("items") or [])]
+        items.append(text)
+        while (len(items) > CONTEXT_QUEUE_MAX_ITEMS
+               or len(_merge_queued_items(items)) > CONTEXT_QUEUE_MAX_CHARS):
+            if len(items) <= 1:
+                break  # never drop the only (even oversized) item
+            items.pop(0)
+            trimmed += 1
+        ent["items"] = items
+        ent["updated_at"] = now
+        # One idempotency id per queue batch: stable across crash retries
+        # of this merged issue, fresh for the next batch (so an identical
+        # briefing days later is never deduped away by the 30-day ledger).
+        if not ent.get("batch_id"):
+            ent["batch_id"] = secrets.token_hex(8)
+        q[to_user_id] = ent
+        _save_proactive_queue_unlocked(q)
+    if trimmed:
+        print(f"CONTEXT_QUEUE_TRIMMED:{trimmed} older item(s) trimmed for "
+              f"{to_user_id}", file=sys.stderr, flush=True)
+    return len(items)
+
+
+def _queue_expired_proactive(to_user_id, text, status=None):
+    """Queue a briefing whose context_token has expired; report success so
+    cron/briefing callers do not treat a protocol limit as their own error.
+    `status` is the age estimate or `_expired_server_status()` when expiry
+    was confirmed by the server; either way the CONTEXT_TOKEN_EXPIRED
+    warning is emitted."""
+    if status is None:
+        status = _context_token_status(to_user_id)
+    n = _queue_proactive(to_user_id, text)
+    _emit_context_warning(to_user_id, status)
+    _audit_send("proactive", to_user_id, None, "queued",
+                error="context_token_expired")
+    print(f"PROACTIVE_QUEUED:{n} item(s) merged for {to_user_id}; "
+          "waiting for the next inbound WeChat message to refresh "
+          "context_token")
+    return 0 if n is not None else 1
+
+
+def _flush_proactive_queue(to_user_id):
+    """Send the latest merged issue for one recipient after poll refreshed
+    their context_token. Uses a deterministic send-ledger key so a crash
+    between delivery and queue removal cannot send the issue twice. Never
+    raises: a failed flush leaves the queue for the next inbound message."""
+    if not _proactive_queue_enabled():
+        return 0
+    with _context_queue_lock():
+        q = _load_proactive_queue_unlocked()
+        ent = q.get(to_user_id) or {}
+        items = [str(i) for i in (ent.get("items") or [])]
+        merged = _merge_queued_items(items)
+        batch_id = ent.get("batch_id")
+    if not items or not merged:
+        return 0
+    # Defense in depth: the allowlist may have changed while items sat queued.
+    if not _recipient_allowed(to_user_id):
+        _audit_send("proactive", to_user_id, None, "refused",
+                    error="recipient_not_allowed")
+        with _context_queue_lock():
+            q = _load_proactive_queue_unlocked()
+            q.pop(to_user_id, None)
+            _save_proactive_queue_unlocked(q)
+        print(f"CONTEXT_QUEUE_DENIED:{to_user_id}: recipient is not in "
+              "ILINK_SEND_ALLOWLIST; queued issue discarded",
+              file=sys.stderr, flush=True)
+        return 0
+    if isinstance(batch_id, str) and batch_id:
+        key = f"ctxq-{batch_id}"
+    else:  # legacy queue without batch_id: deterministic fallback
+        key = ("ctxq-" + hashlib.sha256(
+            (str(to_user_id) + "\0" + merged).encode("utf-8")).hexdigest()[:24])
+    try:
+        rc, out = _capture_stdout(cmd_proactive, to_user_id, merged,
+                                  key=key, queue_on_expiry=False)
+    except Exception as e:
+        print(f"CONTEXT_QUEUE_FLUSH_ERROR:{type(e).__name__}",
+              file=sys.stderr, flush=True)
+        return 0
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    marker = lines[0] if lines else ""
+    if rc == 0 and marker in ("PROACTIVE_OK", "SEND_ALREADY_SENT"):
+        partial = 0
+        with _context_queue_lock():
+            q = _load_proactive_queue_unlocked()
+            cur = [str(i) for i in ((q.get(to_user_id) or {}).get("items") or [])]
+            # Drop only the prefix that was actually sent; briefings queued
+            # during the network send become a new ledger batch so they are
+            # never replayed under the already-sent ctxq-<batch_id> key.
+            if cur[:len(items)] == items:
+                leftover = cur[len(items):]
+                if leftover:
+                    ent = q.get(to_user_id) or {}
+                    ent["items"] = leftover
+                    ent["batch_id"] = secrets.token_hex(8)
+                    ent["updated_at"] = int(time.time())
+                    q[to_user_id] = ent
+                    partial = len(leftover)
+                else:
+                    q.pop(to_user_id, None)
+                _save_proactive_queue_unlocked(q)
+        if partial:
+            print(f"CONTEXT_QUEUE_FLUSHED_PARTIAL:{to_user_id}:{len(items)} of "
+                  f"{len(items) + partial} item(s) merged -> {marker}; "
+                  f"{partial} item(s) queued in a new batch",
+                  file=sys.stderr, flush=True)
+        else:
+            print(f"CONTEXT_QUEUE_FLUSHED:{to_user_id}:{len(items)} item(s) "
+                  f"merged -> {marker}", file=sys.stderr, flush=True)
+        return 1
+    print(f"CONTEXT_QUEUE_DEFERRED:{to_user_id}:{marker[:120]}",
+          file=sys.stderr, flush=True)
+    return 0
+
+
+def cmd_proactive_queue(action="status", to_user_id=None):
+    """Inspect or manually manage the merged proactive queue:
+    `ilink.py proactive-queue [status|flush|clear] [to_user_id]`."""
+    if action not in ("status", "flush", "clear"):
+        print("usage: ilink.py proactive-queue [status|flush|clear] "
+              "[to_user_id]")
+        return 2
+    q = _load_proactive_queue()
+    if action == "status":
+        for target in sorted(q):
+            ent = q[target] or {}
+            items = ent.get("items") or []
+            print(f"PROACTIVE_QUEUE:{target}:{len(items)} item(s), "
+                  f"{len(_merge_queued_items(items))} char(s)")
+        if not q:
+            print("PROACTIVE_QUEUE_EMPTY")
+        return 0
+    if to_user_id is None:
+        print("usage: ilink.py proactive-queue "
+              f"{action} <to_user_id>")
+        return 2
+    if action == "clear":
+        with _context_queue_lock():
+            cur = _load_proactive_queue_unlocked()
+            if cur.pop(to_user_id, None) is not None:
+                _save_proactive_queue_unlocked(cur)
+        print(f"PROACTIVE_QUEUE_CLEARED:{to_user_id}")
+        return 0
+    sent = _flush_proactive_queue(to_user_id)
+    if sent or to_user_id not in _load_proactive_queue():
+        print(f"PROACTIVE_QUEUE_FLUSHED:{to_user_id}" if sent
+              else f"PROACTIVE_QUEUE_CLEARED:{to_user_id}")
+        return 0
+    print(f"PROACTIVE_QUEUE_NOT_FLUSHED:{to_user_id}")
+    return 1
+
+
 def _read_stdin_text():
     """stdin as text that never raises on a byte its encoding rejects:
     such bytes arrive as lone surrogates ("surrogateescape", the same
@@ -7369,15 +7830,19 @@ def _read_stdin_text():
 
 
 @_keyed_send_locked
-def cmd_proactive(to_user_id, text, key=None):
+def cmd_proactive(to_user_id, text, key=None, queue_on_expiry=True):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。
-    Trust boundary (review 2026-12-15, round 4, L-02): this command
-    does NOT check whether to_user_id is an owner. No recipient
-    authorization exists here by design — the local CLI caller IS
-    the trusted party (whoever can run this already holds the shell
-    and session.json). Do not expose these send commands to a
-    non-local caller and then assume an owner check protects them;
-    if that ever changes, add the check here first."""
+    Recipient is checked against ILINK_SEND_ALLOWLIST first (default:
+    bound owners in owner.json). When the cached context_token is known
+    to be expired — by age or by the server's ret=-2 / 'prepare failed'
+    signature after the tokenless retry — queue_on_expiry merges the
+    briefing into proactive_queue.json instead of failing or dropping it;
+    poll flushes the merged issue once an inbound message refreshes the
+    token. The queue never bypasses the recipient allowlist."""
+    denied = _check_send_recipient(to_user_id, "proactive",
+                                   "PROACTIVE_RECIPIENT_DENIED")
+    if denied:
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -7392,6 +7857,11 @@ def cmd_proactive(to_user_id, text, key=None):
         print(f"{_text_err}: refusing to send "
               f"{_SEND_TEXT_WHY.get(_text_err, 'empty or flag-like text')}")
         return 1
+    status = _context_token_status(to_user_id)
+    if (queue_on_expiry and _proactive_queue_enabled()
+            and status["state"] == "expired"):
+        return _queue_expired_proactive(to_user_id, text, status)
+    _emit_context_warning(to_user_id, status)
     if key:
         try:
             client_id, already_sent = _resolve_send_intent(
@@ -7466,11 +7936,19 @@ def cmd_proactive(to_user_id, text, key=None):
         if outcome2 == "token_expired":
             return _report_token_status()
         if outcome2 != "ok":
+            if (queue_on_expiry and _proactive_queue_enabled()
+                    and _is_context_token_expiry_response(data)):
+                return _queue_expired_proactive(
+                    to_user_id, text, _expired_server_status())
             print(f"PROACTIVE_FAILED:{str(data)[:200]}")
             return 1
     elif outcome != "ok":
         # Permanent application error (non-zero code): no tokenless
         # retry can fix it (round 4, M-11).
+        if (queue_on_expiry and _proactive_queue_enabled()
+                and _is_context_token_expiry_response(data)):
+            return _queue_expired_proactive(
+                to_user_id, text, _expired_server_status())
         print(f"PROACTIVE_FAILED:{str(data)[:200]}")
         return 1
     # The server accepted the message: clear the stale marker now,
@@ -7509,11 +7987,12 @@ def cmd_send(to_user_id, context_token, text, key=None):
     key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
     否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
     同一 client_id，服务端去重兜底，崩溃窗口也不重复投递。
-    Trust boundary (review 2026-12-15, round 4, L-02): like
-    cmd_proactive, this command does NOT check whether to_user_id is
-    an owner. The local CLI caller IS the trusted party (shell +
-    session.json); there is no recipient authorization here. Do not
-    expose this to a non-local caller and assume otherwise."""
+    Recipient is checked against ILINK_SEND_ALLOWLIST (default: bound
+    owners in owner.json) before the ledger or network is touched."""
+    denied = _check_send_recipient(to_user_id, "send",
+                                   "SEND_RECIPIENT_DENIED")
+    if denied:
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -7971,8 +8450,9 @@ def cmd_reply(to_user_id, texts, key, ctx=None, as_json=False, guard=True,
     TOKEN_STALE (as for send), 4 newer messages are waiting in the queue
     (re-compose, or pass --no-guard on the last round) — the REPLY_* / SEND_*
     marker lines say which. Recipient must be an allowlisted owner: a reply
-    answers a message that was queued for an owner, so this is code-enforced
-    here even though send/proactive trust their local caller."""
+    answers a message that was queued for an owner, so this is stricter than
+    the ILINK_SEND_ALLOWLIST check that send/proactive enforce via
+    _check_send_recipient."""
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -9703,6 +10183,8 @@ def _media_item(path, up, media_type, playtime_ms=0):
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
+    if _check_send_recipient(to_user_id, "media", "SEND_RECIPIENT_DENIED"):
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -9833,6 +10315,8 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
+    if _check_send_recipient(to_user_id, "media", "PROACTIVE_RECIPIENT_DENIED"):
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -10506,6 +10990,26 @@ def cmd_health(offline=False):
                 "send ledger is missing but send_audit.jsonl exists — "
                 "dedupe history was lost (data dir recreated?); "
                 "retries may resend until the ledger rebuilds")
+
+    # Informational only (never changes the verdict): warn ahead of
+    # context_token expiry and show queued merged briefings.
+    try:
+        q = _load_proactive_queue()
+        queued = sum(len((v or {}).get("items") or []) for v in q.values())
+        states = []
+        for oid in load_owner_ids():
+            st = _context_token_status(oid)
+            if st["state"] in ("expiring", "expired"):
+                detail = (f"~{int(st['remaining'])}s left"
+                          if st["state"] == "expiring"
+                          else f"~{int(st['age'])}s old")
+                states.append(f"{st['state']} ({detail})")
+        if states or queued:
+            lines.append("context_token: " + (
+                ", ".join(states) if states else "owners fresh")
+                + f"; proactive_queue={queued} merged item(s)")
+    except Exception:
+        pass
 
     poll_log = os.path.join(BRIDGE, "poll.log")
     if os.path.exists(poll_log):
@@ -11748,6 +12252,14 @@ def main(argv):
                   "(--key needs a value)", file=sys.stderr)
             return 2
         return cmd_proactive(argv[2], argv[3], key=key)
+    if cmd == "proactive-queue":
+        action = argv[2] if len(argv) > 2 else "status"
+        target = argv[3] if len(argv) > 3 else None
+        if len(argv) > 4:
+            print("usage: ilink.py proactive-queue [status|flush|clear] "
+                  "[to_user_id]")
+            return 2
+        return cmd_proactive_queue(action, target)
     if cmd == "reply":
         usage = ("ilink.py reply <to> --key <id> [--ctx <token>] [--json] "
                  "[--no-guard] [--no-typing-stop] [<text>... | -]")
@@ -11883,7 +12395,7 @@ def main(argv):
           "subscribe unsubscribe send reply proactive typing notify "
           "warm-typing daemon send-image send-file send-video send-voice "
           "proactive-image proactive-file proactive-video "
-          "proactive-voice)", file=sys.stderr)
+          "proactive-voice proactive-queue)", file=sys.stderr)
     return 2
 
 

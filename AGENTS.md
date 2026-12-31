@@ -240,9 +240,14 @@ atomic `mv`. When woken, handle the batch under this contract:
   because releases cut before this check publish just the ilink.py
   hash). Trust anchor, stated plainly: the hash and the code come
   from the same release, so `update-to`'s trust anchor is the
-  security of the GitHub account that cuts the release — there is no
-  signature. Sigstore/GPG signing is a future direction, not
-  implemented.
+  security of the GitHub account that cuts the release unless the
+  optional GPG signature is verified. The `Release` workflow builds
+  `SHA256SUMS` from those artifacts and, when
+  `RELEASE_SIGNING_KEY` is configured, publishes a detached GPG
+  signature `SHA256SUMS.asc`; without it the release is unsigned
+  (fail-safe), and `RELEASE_REQUIRE_SIGNING=true` makes a missing
+  key fail the workflow instead. Setup and verification (including
+  fingerprint pinning): `docs/RELEASE_SIGNING.md`.
 - Replies may use Markdown: the WeChat client renders headings, bold,
   italic, inline code, code blocks (with a language label, copy button
   and syntax highlighting), lists, links, tables, strikethrough,
@@ -337,6 +342,22 @@ atomic `mv`. When woken, handle the batch under this contract:
   so a large clock jump can shift a retry earlier or later.
 - Never manually retry a failed send; the client already retries once with
   the same client_id.
+- Recipient allowlist: `send` / `proactive` (and media variants) refuse
+  any recipient not in `ILINK_SEND_ALLOWLIST`, which defaults to
+  `@owners` (`owner.json`). To push briefings to an approved second
+  account, configure explicit ids (plus `@owners` if replies are also
+  sent through `send`); `*` is an explicit, insecure opt-out. A refusal
+  is audited as `refused` before the ledger, queue or network runs.
+- Expired `context_token` (~1 day, refreshed only by an inbound WeChat
+  message): `ILINK_PROACTIVE_QUEUE` (on by default) warns
+  `ILINK_CONTEXT_WARN_BEFORE` seconds ahead, merges briefings sent
+  while expired into `proactive_queue.json` (`CONTEXT_TOKEN_EXPIRED`
+  + `PROACTIVE_QUEUED`), and flushes one merged issue automatically
+  when poll sees a fresh token (`CONTEXT_QUEUE_FLUSHED`; deterministic
+  ledger key prevents duplicates). `ilink.py proactive-queue` shows or
+  clears pending items; `ILINK_PROACTIVE_QUEUE=0` restores the old
+  failure behavior. See `docs/REAL_SERVER_VERIFICATION.md` for the
+  still-unverified real-server checklist.
 - A body the bridge refuses is never sent: `ilink.py send` / `proactive`
   print a `SEND_TEXT_*` marker and exit 1 — before the ledger or the
   network is touched, with one `refused` line in the audit log —

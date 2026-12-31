@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 os.environ.setdefault("ILINK_DATA_DIR", tempfile.mkdtemp(prefix="ilink-test-startup-"))
 os.environ.setdefault("ILINK_HOOK_STATE_DIR",
                       tempfile.mkdtemp(prefix="ilink-test-startup-state-"))
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 ILINK_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ilink.py")

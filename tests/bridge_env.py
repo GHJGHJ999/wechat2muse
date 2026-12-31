@@ -52,6 +52,8 @@ PATH_ATTRS = tuple(sorted(
 
 # Environment variables a test may set; restored after every test.
 ENV_KEYS = (
+    "ILINK_SEND_ALLOWLIST", "ILINK_PROACTIVE_QUEUE",
+    "ILINK_CONTEXT_TOKEN_TTL", "ILINK_CONTEXT_WARN_BEFORE",
     "ILINK_HOOK_STATE_DIR", "ILINK_CLIENT_IDENTITY", "ILINK_CHANNEL_VERSION",
     "ILINK_BOT_AGENT", "ILINK_INSTANT_COMMANDS", "ILINK_NOTIFY_LIFECYCLE",
     "ILINK_TYPING_KEEPALIVE", "ILINK_TYPING_MAX_SECS", "ILINK_USE_SESSION_BASEURL",
@@ -106,6 +108,9 @@ class BridgeCase(unittest.TestCase):
         for k in ENV_KEYS:
             os.environ.pop(k, None)
         os.environ["ILINK_HOOK_STATE_DIR"] = self.state
+        # Conformance tests exercise arbitrary fixture recipients; the
+        # whitelist itself is tested separately in test_send_allowlist.py.
+        os.environ["ILINK_SEND_ALLOWLIST"] = "*"
         self._saved_misc = {
             "api": ilink.api,
             "stop": ilink._daemon_stop_requested,

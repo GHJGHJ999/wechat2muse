@@ -42,6 +42,7 @@ os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
 
 import daemon as ilink_daemon  # noqa: E402
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 WATCH_SRC = os.path.join(ROOT, "examples", "muse-hook", "ilink-watch.sh")
