@@ -229,3 +229,8 @@ off switch if it misbehaves.
 If something is off: `ILINK_CLIENT_IDENTITY=0` puts the wire format back to
 1.4's, `ILINK_TYPING_KEEPALIVE=off` stops the refreshes, and unsetting the two
 opt-ins returns to the 1.4 behaviour. Please report what the server did.
+
+For the detailed per-feature real-server procedure for typing renewal,
+4000-character splitting and `notifystart` / `notifystop` — and an explicit
+record that none of them has been verified on a real server from the
+development environment — see `docs/REAL_SERVER_VERIFICATION.md`.

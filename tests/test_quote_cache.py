@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-quote-")
 os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = tempfile.mkdtemp(prefix="ilink-test-state-")
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 CURRENT = {"payload": {"msgs": [], "get_updates_buf": "BUF-2"}}

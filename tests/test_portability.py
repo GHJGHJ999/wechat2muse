@@ -42,6 +42,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 sys.path.insert(0, ROOT)
 DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-portability-")
 os.environ["ILINK_DATA_DIR"] = DATA_DIR
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 CURRENT_MONTH = time.strftime("%Y-%m", time.localtime())

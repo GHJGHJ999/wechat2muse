@@ -46,6 +46,7 @@ DATA_DIR = tempfile.mkdtemp(prefix="ilink-test-sqlite-")
 STATE_DIR = tempfile.mkdtemp(prefix="ilink-test-sqlite-state-")
 os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = STATE_DIR
+os.environ.setdefault("ILINK_SEND_ALLOWLIST", "*")  # test harness: allow fixture recipients
 import ilink  # noqa: E402
 
 PATH_ATTRS = ("BRIDGE", "SESSION_FILE", "CONTACTS_FILE", "SEEN_FILE",

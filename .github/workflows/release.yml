@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build checksums/signature and publish for"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "release tag must start with v: $TAG" >&2; exit 1 ;;
+          esac
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.value }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the one test-only dependency (AES for media tests)
+        run: pip install cryptography
+
+      - name: Byte-compile and run the test suite before publishing
+        env:
+          # Protocol-conformance harness allows fixture recipients; the
+          # shipped default remains @owners (deny unknown recipients).
+          ILINK_SEND_ALLOWLIST: "*"
+        run: |
+          python -m py_compile ilink.py daemon.py scripts/verify_release.py
+          python -m unittest discover -s tests -v
+
+      - name: Build SHA256SUMS
+        run: python3 scripts/verify_release.py build --output-dir dist
+
+      - name: Verify SHA256SUMS against the checkout
+        run: python3 scripts/verify_release.py verify --root . --sums dist/SHA256SUMS
+
+      - name: Sign SHA256SUMS with GPG (fail-safe / configurable)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_PASSPHRASE }}
+          RELEASE_REQUIRE_SIGNING: ${{ vars.RELEASE_REQUIRE_SIGNING }}
+        run: |
+          python3 scripts/verify_release.py sign-gpg \
+            --sums dist/SHA256SUMS --output dist/SHA256SUMS.asc
+          if [ -f dist/SHA256SUMS.asc ]; then
+            echo "SIGNING: SHA256SUMS.asc generated" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "SIGNING: skipped (no RELEASE_SIGNING_KEY configured)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Compose release notes
+        run: |
+          python3 scripts/verify_release.py release-notes \
+            --sums dist/SHA256SUMS --signature dist/SHA256SUMS.asc \
+            --output dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub release and assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          ASSETS=(dist/SHA256SUMS)
+          if [ -f dist/SHA256SUMS.asc ]; then
+            ASSETS+=(dist/SHA256SUMS.asc)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" --title "$TAG" \
+              --notes-file dist/RELEASE_NOTES.md "${ASSETS[@]}"
+          fi

@@ -299,6 +299,9 @@ python3 ilink.py health              # 多了 api: / features: / QR login: 三�
 | `ILINK_BIND_SCANNER_ONLY` | 关 | `1` 让 `bind` 绑定窗口只接受扫码登录的那个账号，其他人的消息进入待批准列表；没有扫码账号记录时拒绝开窗（`BIND_NO_SCANNER`） |
 | `ILINK_CONNECT_TIMEOUT` | 10 | 新建连接允许花在建连上的秒数（TCP，https 还含 TLS），1–60；请求本身的超时不变 |
 | `ILINK_CONNECT_HEDGE` | 开 | `0` 回到一个地址一个地址地试、每个给满整条请求超时的旧做法 |
+| `ILINK_SEND_ALLOWLIST` | `@owners` | `send` / `proactive`（含媒体版）收件人白名单：默认只放行 `owner.json`；支持逗号分隔的 ID、`@owners`、`*`（显式放行任意，不安全） |
+| `ILINK_PROACTIVE_QUEUE` | 开 | `1` 开启：context_token 过期时把主动推送合并入队，下一条入站消息刷新 token 后自动发出；`0` 恢复旧的失败行为 |
+| `ILINK_CONTEXT_TOKEN_TTL` / `ILINK_CONTEXT_WARN_BEFORE` | 86400 / 3600 | 本地估算 context_token 寿命（秒）与提前提醒窗口（秒）；只影响本地提醒与排队，不改协议 |
 
 **老实话**：1.5 新增的全部线上行为，**只对着脚本化的假服务器测过，没有连过真实
 iLink 服务器**。官方行为是对照腾讯插件的文档与源码实现的；服务端对超过 4000 字的
@@ -482,10 +485,14 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   `send-voice` / `proactive-voice` 已禁用：通道会静默丢弃语音、
   API 却返回成功，继续开放等于假成功；官方一旦支持再恢复这两个
   命令。在此之前想让机器人“出声”，可把音频当文件或视频发送。
-- **send/proactive 不校验收件人** — 本地 CLI 调用者即被信任主体（须
-  持有本机 shell 与 `session.json`），`send` / `proactive`（含媒体版）
-  命令本身不对收件人做 owner 白名单校验；不要把这些命令暴露给非本地
-  调用方，再假设存在收件人鉴权。
+- **send/proactive 默认只发给已绑定 owner** — `ILINK_SEND_ALLOWLIST`
+  默认 `@owners`（只放行 `owner.json` 里的 account），任意其他收件人
+  一律拒绝（`SEND_RECIPIENT_DENIED` / `PROACTIVE_RECIPIENT_DENIED`），
+  且拒绝发生在账本、队列和网络之前，不会误触发 downlink-dead 告警。
+  如需主动推送给其他已批准账号，显式配置逗号分隔的 ID（可含
+  `@owners`）；只有明确设置 `ILINK_SEND_ALLOWLIST=*` 才放行任意收件人
+  （不推荐）。本地 shell 仍是信任边界：持有 `session.json` 的人可以
+  改环境变量，不要把 send/proactive 暴露给非本地调用方。
 - **工具调用进度消息发不出去（接口有、通道不用）**：iLink 协议里
   确实定义了这东西——消息类型 11（`tool_call_start_item`）和 12
   （`tool_call_result_item`），腾讯官方插件也会在模型每次调工具时
@@ -518,6 +525,10 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   过期后主动推送失败（`ret=-2`），去 token 兜底重试与空游标
   `getupdates` 拿新 token 均已实测无效——只能等主人在微信发一条
   消息，下一轮询刷新 token 后推送才恢复。不用重新扫码。
+  本分支为此加了本地流程（不改协议）：提前 `ILINK_CONTEXT_WARN_BEFORE`
+  秒提醒；过期期间把多条主动推送合并存入 `proactive_queue.json`
+  （`ilink.py proactive-queue` 可查看/清空），下一条入站消息刷新
+  token 后自动发一次合并内容（用确定性账本 key 防重复）。
 - **只能收到主动发给机器人的消息**：iLink 是独立的机器人身份，
   看不到你主号的消息、通讯录、朋友圈——官方协议里根本没有这些端点，
   谁说有谁就是在用逆向协议（有封号风险）。
@@ -530,8 +541,11 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   需要手动去改——凡是改了契约的版本，更新程序会把新版 AGENTS.md
   下载到部署目录的 AGENTS.md.new 备查，对照改一下定义才能生效；
   更新完的消息里也会写明这一点。只装 Release tag，不装 main 的
-  最新代码，也不认任意链接。更新校验的信任锚是 GitHub 账号安全：
-  hash 与代码同出一个 release，无签名（sigstore/GPG 是后续方向）。
+  最新代码，也不认任意链接。  更新校验的信任锚是 GitHub 账号安全：
+  hash 与代码同出一个 release；Release 流水线在配置了
+  `RELEASE_SIGNING_KEY` 时还会对 `SHA256SUMS` 生成 GPG 分离签名
+  `SHA256SUMS.asc`（无密钥则只发布校验和并在 release notes 中写明），
+  验证方法见 [`docs/RELEASE_SIGNING.md`](docs/RELEASE_SIGNING.md)。
 - **微信内斜杠命令：基本不做，唯一的例外默认关闭**：微信不像
   Telegram，输入 / 不会弹出命令菜单，斜杠命令发出去只是普通文字、
   没有发现入口；分身是 LLM，自然语言已覆盖同类意图（“状态怎么样”
@@ -547,7 +561,9 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   服务器测的，没有连过真实 iLink 服务器。服务端对超过 4000 字的
   文本到底怎么处理没有文档；`notifystart` / `notifystop` 在服务端有没有
   效果、手机上的“正在输入”自己能亮多久，同样未知。每一项都有关闭
-  开关，见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
+  开关，见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)；逐项的真机验收步骤与
+  本次环境未连真机的记录见
+  [`docs/REAL_SERVER_VERIFICATION.md`](docs/REAL_SERVER_VERIFICATION.md)。
 - **“正在输入”续期只在 daemon 模式有**：纯 hook 模式没有常驻进程，
   不会自己续，长回复仍是亮一下就灭（`reply` 发完会主动取消它）。
 - **运行平台：Linux / macOS（POSIX）为准，Windows 只能跑一部分**：
