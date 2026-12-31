@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from http.client import IncompleteRead
 
@@ -143,6 +144,41 @@ class DownloadTooLargeTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)  # fatal: no 4-attempt retry
         self.assertEqual(calls[0][2], ilink.MEDIA_MAX_BYTES)
         self.assertIn("MEDIA_ERROR:too large", err.getvalue())
+
+
+class RedirectErrorRedactionTest(unittest.TestCase):
+    """A refused redirect is named in the error text, host and path only.
+    The query string of a CDN URL carries the download token, and this
+    text reaches stderr (MEDIA_ERROR ... last=...) and the journal."""
+
+    def setUp(self):
+        self._orig_urlopen = urllib.request.urlopen
+        self.addCleanup(setattr, urllib.request, "urlopen", self._orig_urlopen)
+
+    def test_disallowed_redirect_error_drops_query_and_fragment(self):
+        class Redirected(FakeResp):
+            def geturl(self):
+                return ("https://evil.example.net/loot"
+                        "?encrypted_query_param=SECRET-TOKEN#frag")
+
+        resp = Redirected([b"abc"], headers={"Content-Length": "3"})
+        urllib.request.urlopen = lambda req, timeout=None: resp
+        with self.assertRaises(urllib.error.URLError) as cm:
+            ilink._http_get_range(
+                "https://novac2c.cdn.weixin.qq.com/download"
+                "?encrypted_query_param=ORIGINAL")
+        text = str(cm.exception)
+        self.assertIn("evil.example.net/loot", text)
+        self.assertNotIn("SECRET-TOKEN", text)
+        self.assertNotIn("?", text)
+        self.assertNotIn("#", text)
+
+    def test_url_without_query_keeps_scheme_host_and_path(self):
+        self.assertEqual(
+            ilink._url_without_query("https://h.example/a/b?x=1&y=2#f"),
+            "https://h.example/a/b")
+        self.assertEqual(ilink._url_without_query("https://h.example/a"),
+                         "https://h.example/a")
 
 
 if __name__ == "__main__":

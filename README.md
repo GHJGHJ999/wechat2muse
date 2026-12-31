@@ -296,6 +296,7 @@ python3 ilink.py health              # 多了 api: / features: / QR login: 三�
 | `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | 守候 worker 查队列的间隔 / 刷心跳的间隔（秒） |
 | `ILINK_CLIENT_IDENTITY` | 开 | `0` 还原 1.5 之前的线格式 |
 | `ILINK_LOGIN_VERIFY_PIN` | 关 | `1` 要求服务端在登录时强制校验手机上的 PIN（对应官方客户端的 `verifyPin`）；微信已预告绑定时将要求输入 PIN |
+| `ILINK_BIND_SCANNER_ONLY` | 关 | `1` 让 `bind` 绑定窗口只接受扫码登录的那个账号，其他人的消息进入待批准列表；没有扫码账号记录时拒绝开窗（`BIND_NO_SCANNER`） |
 | `ILINK_CONNECT_TIMEOUT` | 10 | 新建连接允许花在建连上的秒数（TCP，https 还含 TLS），1–60；请求本身的超时不变 |
 | `ILINK_CONNECT_HEDGE` | 开 | `0` 回到一个地址一个地址地试、每个给满整条请求超时的旧做法 |
 
