@@ -265,6 +265,47 @@ class HealthTest(unittest.TestCase):
         self.assertIn("snapshot: unreadable", out)
         self.assertIn("not parseable", out)
 
+    def test_missing_updated_at_uses_mtime_to_show_expiry(self):
+        # A header without updated_at used to be reported only as
+        # unreadable, hiding that the file itself had expired. Health
+        # must show the mtime age and call out the staleness.
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
+        write_snapshot(version="33", updated_at="")
+        path = os.path.join(STATE_DIR, "shared-context.md")
+        old = time.time() - 13 * 3600
+        os.utime(path, (old, old))
+        code, out = run_health()
+        self.assertEqual(code, 1)
+        self.assertIn("no usable updated_at", out)
+        self.assertIn("file mtime 13h old", out)
+        self.assertIn("stale (> 12h)", out)
+        self.assertIn("verdict: WARNINGS", out)
+
+    def test_bad_timestamp_falls_back_to_mtime_for_expiry(self):
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
+        write_snapshot(version="33", updated_at="not-a-date")
+        path = os.path.join(STATE_DIR, "shared-context.md")
+        old = time.time() - 13 * 3600
+        os.utime(path, (old, old))
+        code, out = run_health()
+        self.assertEqual(code, 1)
+        self.assertIn("not parseable", out)
+        self.assertIn("file mtime 13h old", out)
+        self.assertIn("stale (> 12h)", out)
+
+    def test_snapshot_header_tolerates_bom_whitespace_and_bullet(self):
+        write_session(bot_token="tok", login_at=int(time.time()) - 3600)
+        fresh = datetime.now(timezone.utc).isoformat()
+        with open(os.path.join(STATE_DIR, "shared-context.md"),
+                  "w", encoding="utf-8") as f:
+            f.write("\ufeffversion: 34\n"
+                    "  - updated_at: "
+                    + fresh + "\nttl_hours: 6\n")
+        code, out = run_health()
+        self.assertEqual(code, 0)
+        self.assertIn("snapshot: v34,", out)
+        self.assertNotIn("snapshot: unreadable", out)
+
 
 class HealthScannerTest(unittest.TestCase):
     """`QR login:` compares the account that scanned the code with the owner
@@ -366,7 +407,8 @@ class HealthScannerTest(unittest.TestCase):
 
 class HealthSettingsTest(unittest.TestCase):
     """The `api:` and `features:` lines: where calls go and what the opt-in
-    switches resolve to. Information only; the verdict never depends on them."""
+    switches resolve to. These lines never change the verdict themselves;
+    only a feature config drift against a live driver snapshot warns."""
 
     SWITCHES = ("ILINK_CLIENT_IDENTITY", "ILINK_INSTANT_COMMANDS",
                 "ILINK_NOTIFY_LIFECYCLE", "ILINK_TYPING_KEEPALIVE",
@@ -530,6 +572,78 @@ class HealthSettingsTest(unittest.TestCase):
                          "(unreadable)")
         self.assertEqual(ilink._origin_for_display("https://a.b:8443/x?y#z"),
                          "https://a.b:8443")
+
+    def write_features(self, name, env, ts=None):
+        if ts is None:
+            ts = int(time.time())
+        with open(os.path.join(STATE_DIR, name), "w", encoding="utf-8") as f:
+            json.dump({"driver": "hook" if "hook" in name else "daemon",
+                       "ts": ts, "env": env}, f)
+
+    def set_daemon_alive(self, poll="ok"):
+        with open(os.path.join(STATE_DIR, "ilink-daemon-heartbeat"), "w"):
+            pass
+        with open(os.path.join(STATE_DIR, "ilink-daemon-status.json"),
+                  "w", encoding="utf-8") as f:
+            json.dump({"ts": int(time.time()), "poll": poll,
+                       "msgs": 0, "error": ""}, f)
+
+    def test_hook_definition_drift_from_health_process_warns(self):
+        # The hook definition enables instant commands; the shell that
+        # runs health does not. The features line still reports this
+        # process, and the mismatch is a real warning, not silent.
+        self.write_features("ilink-hook-features.json",
+                            {"ILINK_INSTANT_COMMANDS": "1"})
+        code, out = self.health()
+        self.assertEqual(code, 1)
+        self.assertIn("hook features: client_identity=on "
+                      "instant_commands=on", out)
+        self.assertIn("WARN: feature config drift:", out)
+        self.assertIn("instant_commands (this health process=off, "
+                      "hook definition=on)", out)
+        self.assertIn("verdict: WARNINGS", out)
+
+    def test_aligned_hook_features_do_not_warn(self):
+        self.write_features("ilink-hook-features.json",
+                            {"ILINK_INSTANT_COMMANDS": "1"})
+        code, out = self.health({"ILINK_INSTANT_COMMANDS": "1"})
+        self.assertEqual(code, 0)
+        self.assertIn("hook features:", out)
+        self.assertNotIn("feature config drift", out)
+
+    def test_daemon_feature_drift_warns_against_health_and_hook(self):
+        self.set_daemon_alive()
+        self.write_features("ilink-hook-features.json",
+                            {"ILINK_INSTANT_COMMANDS": "1"})
+        self.write_features("ilink-daemon-features.json",
+                            {"ILINK_INSTANT_COMMANDS": "0"})
+        code, out = self.health({"ILINK_INSTANT_COMMANDS": "1"})
+        self.assertEqual(code, 1)
+        self.assertIn("daemon features: client_identity=on "
+                      "instant_commands=off", out)
+        self.assertIn("instant_commands (this health process=on, "
+                      "hook definition=on, daemon=off)", out)
+
+    def test_stale_hook_or_stopped_daemon_snapshot_is_ignored(self):
+        self.write_features("ilink-hook-features.json",
+                            {"ILINK_INSTANT_COMMANDS": "1"},
+                            ts=int(time.time()) - 600)
+        self.set_daemon_alive(poll="stopped")
+        self.write_features("ilink-daemon-features.json",
+                            {"ILINK_INSTANT_COMMANDS": "1"})
+        code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertNotIn("hook features:", out)
+        self.assertNotIn("daemon features:", out)
+        self.assertNotIn("feature config drift", out)
+
+    def test_corrupt_feature_snapshot_is_ignored(self):
+        with open(os.path.join(STATE_DIR, "ilink-hook-features.json"),
+                  "w", encoding="utf-8") as f:
+            f.write("{not json")
+        code, out = self.health()
+        self.assertEqual(code, 0)
+        self.assertNotIn("feature config drift", out)
 
 
 if __name__ == "__main__":

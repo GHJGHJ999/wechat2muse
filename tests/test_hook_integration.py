@@ -399,6 +399,27 @@ class HookIntegrationTest(unittest.TestCase):
         calls = self.run_hook()
         self.assertIn('WAKE pending_wechat_messages {"count":3', calls)
 
+    def test_hook_records_feature_switch_snapshot(self):
+        # The hook definition's ILINK_* switches are recorded verbatim
+        # for ilink.py health's config-drift check (unset ones as "").
+        self.run_hook(EMPTY, extra_env={
+            "ILINK_INSTANT_COMMANDS": "1",
+            "ILINK_TYPING_KEEPALIVE": "10",
+        })
+        path = os.path.join(self.state, "ilink-hook-features.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["driver"], "hook")
+        self.assertIsInstance(data["ts"], int)
+        self.assertEqual(data["env"]["ILINK_INSTANT_COMMANDS"], "1")
+        self.assertEqual(data["env"]["ILINK_TYPING_KEEPALIVE"], "10")
+        self.assertEqual(data["env"]["ILINK_NOTIFY_LIFECYCLE"], "")
+
+    def test_dry_run_does_not_write_feature_snapshot(self):
+        self.run_hook(EMPTY, dry=True)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "ilink-hook-features.json")))
+
 
 if __name__ == "__main__":
     unittest.main()

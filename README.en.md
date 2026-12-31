@@ -312,6 +312,18 @@ running an idempotent starter every round to keep it alive (see issue
 #25; touch `ilink-daemon-off` to pause the keeper's systemd-unit
 restore so the two drivers don't fight).
 
+**Feature switches and config drift**: a systemd unit does not inherit
+the hook definition's environment either. Any `ILINK_*` switch enabled
+for the hook (`ILINK_INSTANT_COMMANDS`, `ILINK_NOTIFY_LIFECYCLE`,
+`ILINK_TYPING_KEEPALIVE` / `ILINK_TYPING_MAX_SECS`,
+`ILINK_REPLY_TEXT_LIMIT`, `ILINK_CLIENT_IDENTITY`) must be repeated in
+the unit's `Environment=` lines (see the commented template), or the
+feature silently falls back to its default once the daemon takes over.
+The hook and daemon each record the switches they actually resolved in
+the state dir; `ilink.py health` compares the hook definition, the
+daemon and its own process and warns `feature config drift` (exit 1)
+when they disagree.
+
 Details: `examples/muse-hook/README.md` and `AGENTS.md` §2, §2.5, §4.
 
 ## 1.5: closer to the official client, better for talking to Muse

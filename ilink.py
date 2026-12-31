@@ -1209,8 +1209,9 @@ _BOT_AGENT_TOKEN_RE = re.compile(
 BOT_AGENT_MAX_LEN = 256
 
 
-def _identity_enabled():
-    return os.environ.get("ILINK_CLIENT_IDENTITY", "1").strip() != "0"
+def _identity_enabled(env=None):
+    env = os.environ if env is None else env
+    return env.get("ILINK_CLIENT_IDENTITY", "1").strip() != "0"
 
 
 def _channel_version():
@@ -2403,6 +2404,21 @@ WARM_TYPING_MIN_AGE_SECS = 150
 DAEMON_HEARTBEAT_NAME = "ilink-daemon-heartbeat"
 DAEMON_STATUS_NAME = "ilink-daemon-status.json"
 DAEMON_LOG_NAME = "ilink-daemon.log"
+# Feature-switch snapshots (config drift check): the hook definition and
+# the daemon each record the raw ILINK_* feature env they ran with, so
+# health can compare them with each other and with its own process and
+# warn when a switch silently differs or disappears.
+HOOK_FEATURES_NAME = "ilink-hook-features.json"
+DAEMON_FEATURES_NAME = "ilink-daemon-features.json"
+HOOK_FEATURES_FRESH_SECS = 300
+FEATURE_ENV_KEYS = (
+    "ILINK_CLIENT_IDENTITY",
+    "ILINK_INSTANT_COMMANDS",
+    "ILINK_NOTIFY_LIFECYCLE",
+    "ILINK_TYPING_KEEPALIVE",
+    "ILINK_TYPING_MAX_SECS",
+    "ILINK_REPLY_TEXT_LIMIT",
+)
 DAEMON_COMMIT_PENDING_NAME = "ilink-commit-pending.json"
 DAEMON_HEARTBEAT_STALE_SECS = 60  # hook: heartbeat older than this = daemon dead/wedged
 DAEMON_LOCK_WEDGED_SECS = 120  # hook: driver lock held this long with no
@@ -5616,10 +5632,11 @@ _INSTANT_RE = re.compile(r"^[/／]([A-Za-z][A-Za-z0-9_-]{0,31})(?:\s+(.+))?$", r
 _PROCESS_STARTED = time.monotonic()
 
 
-def _instant_commands_enabled():
+def _instant_commands_enabled(env=None):
     """ILINK_INSTANT_COMMANDS=1 (also true / yes / on). Anything else, unset
     included, leaves the feature off: it changes what the worker sees."""
-    return (os.environ.get("ILINK_INSTANT_COMMANDS", "").strip().lower()
+    env = os.environ if env is None else env
+    return (env.get("ILINK_INSTANT_COMMANDS", "").strip().lower()
             in _ON_WORDS)
 
 
@@ -7714,11 +7731,12 @@ _SPLIT_SENTENCE_RE = re.compile(
 _SPLIT_CLOSER_RESERVE = 1 + 16        # "\n" + the longest fence marker
 
 
-def _reply_text_limit():
+def _reply_text_limit(env=None):
     """Longest text bubble `reply` sends, in UTF-16 code units: 4000 as the
     official client; ILINK_REPLY_TEXT_LIMIT overrides it (clamped to
     500..20000; anything that is not an integer reads as the default)."""
-    raw = os.environ.get("ILINK_REPLY_TEXT_LIMIT", "").strip()
+    env = os.environ if env is None else env
+    raw = env.get("ILINK_REPLY_TEXT_LIMIT", "").strip()
     try:
         value = int(raw) if raw else REPLY_TEXT_LIMIT
     except ValueError:
@@ -8090,10 +8108,11 @@ TYPING_KEEPALIVE_MAX_FAILURES = 3     # consecutive failed refreshes, then give 
 _TYPING_OFF_WORDS = ("off", "false", "no", "disable", "disabled")
 
 
-def _env_float(name, default, lo, hi):
+def _env_float(name, default, lo, hi, env=None):
     """A float from the environment, clamped to [lo, hi]; unset, blank,
     unparseable or NaN reads as `default`."""
-    raw = os.environ.get(name, "").strip()
+    env = os.environ if env is None else env
+    raw = env.get(name, "").strip()
     if not raw:
         return default
     try:
@@ -8105,11 +8124,12 @@ def _env_float(name, default, lo, hi):
     return min(hi, max(lo, value))
 
 
-def _typing_keepalive_secs():
+def _typing_keepalive_secs(env=None):
     """Seconds between keepalive refreshes (ILINK_TYPING_KEEPALIVE, default 5,
     clamped to 2..60), or None when it is switched off (0, a negative number,
     off / false / no)."""
-    raw = os.environ.get("ILINK_TYPING_KEEPALIVE", "").strip().lower()
+    env = os.environ if env is None else env
+    raw = env.get("ILINK_TYPING_KEEPALIVE", "").strip().lower()
     if raw in _TYPING_OFF_WORDS:
         return None
     try:
@@ -8118,14 +8138,15 @@ def _typing_keepalive_secs():
     except ValueError:
         pass  # unparseable: _env_float falls back to the default
     return _env_float("ILINK_TYPING_KEEPALIVE", TYPING_KEEPALIVE_DEFAULT_SECS,
-                      TYPING_KEEPALIVE_MIN_SECS, TYPING_KEEPALIVE_LIMIT_SECS)
+                      TYPING_KEEPALIVE_MIN_SECS, TYPING_KEEPALIVE_LIMIT_SECS,
+                      env=env)
 
 
-def _typing_max_secs():
+def _typing_max_secs(env=None):
     """Longest one batch may keep the indicator lit (ILINK_TYPING_MAX_SECS,
     default 300, clamped to 10..3600)."""
     return _env_float("ILINK_TYPING_MAX_SECS", TYPING_MAX_DEFAULT_SECS,
-                      TYPING_MAX_MIN_SECS, TYPING_MAX_LIMIT_SECS)
+                      TYPING_MAX_MIN_SECS, TYPING_MAX_LIMIT_SECS, env=env)
 
 
 def _typing_session_read():
@@ -8310,10 +8331,11 @@ def cmd_notify(word):
     return 0 if ok else 1
 
 
-def _notify_lifecycle_enabled():
+def _notify_lifecycle_enabled(env=None):
     """ILINK_NOTIFY_LIFECYCLE=1 (also true / yes / on): the daemon tells the
     backend when it starts and stops. Off unless asked."""
-    return os.environ.get("ILINK_NOTIFY_LIFECYCLE", "").strip().lower() in _ON_WORDS
+    env = os.environ if env is None else env
+    return env.get("ILINK_NOTIFY_LIFECYCLE", "").strip().lower() in _ON_WORDS
 
 
 def _daemon_notify_lifecycle(state_dir, word, wait=0.0):
@@ -8582,6 +8604,33 @@ def _daemon_write_status(state_dir, poll, msgs=0, error=""):
         _DAEMON_STATUS_FAILURES += 1
         _daemon_log(state_dir,
                     f"STATUS_WRITE_FAILED:{_DAEMON_STATUS_FAILURES}:{e}"[:200])
+
+
+def _daemon_write_features(state_dir):
+    """Record the raw ILINK_* feature env this daemon resolved from its
+    own process environment (the systemd unit or the shell that started
+    it). health compares this against the hook definition and its own
+    environment so a switch that only exists on one side — e.g.
+    ILINK_INSTANT_COMMANDS set in the hook definition but missing from
+    the unit — is reported as feature drift instead of silently turning
+    off. Never raises: this is diagnostic state only."""
+    try:
+        _atomic_write(
+            os.path.join(state_dir, DAEMON_FEATURES_NAME),
+            _json_writer({"driver": "daemon", "ts": int(time.time()),
+                          "env": _env_feature_snapshot()}),
+            durable=False)
+    except Exception as e:  # noqa: BLE001 - diagnostic only
+        _daemon_log(state_dir,
+                    f"FEATURES_WRITE_FAILED:{type(e).__name__}"[:200])
+
+
+def _env_feature_snapshot(env=None):
+    """The raw feature-switch environment as a JSON-safe dict. Only the
+    non-secret ILINK_* switches printed by health's features line; values
+    stay raw so health resolves them with the same code the drivers use."""
+    env = os.environ if env is None else env
+    return {key: str(env.get(key, "")) for key in FEATURE_ENV_KEYS}
 
 
 def _daemon_log(state_dir, line):
@@ -9251,6 +9300,7 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
     _daemon_log(state_dir, "DAEMON_START")
     _daemon_touch_heartbeat(state_dir)
     _daemon_write_status(state_dir, "starting")
+    _daemon_write_features(state_dir)
     _daemon_warm_stores(state_dir)
     _daemon_sweep_orphans(state_dir)
     print("DAEMON_START: hybrid poll daemon running", flush=True)
@@ -9995,21 +10045,51 @@ def _shared_context_snapshot_status(state_dir, now):
                 "shared-context snapshot could not be read")
     version = None
     updated_at = None
-    for ln in header.splitlines():
-        if ln.startswith("version:"):
-            version = ln.split(":", 1)[1].strip()
-        elif ln.startswith("updated_at:"):
-            updated_at = ln.split(":", 1)[1].strip()
+    for raw in header.splitlines():
+        ln = raw.lstrip("\ufeff").strip()
+        if ln.startswith(("- ", "* ")):
+            ln = ln[2:].lstrip()
+        low = ln.lower()
+        if low.startswith("version:"):
+            version = ln.split(":", 1)[1].strip().strip("\"'`")
+        elif low.startswith("updated_at:"):
+            updated_at = ln.split(":", 1)[1].strip().strip("\"'`")
+    # Fall back to the file's mtime when the header cannot tell us the
+    # age: a missing or malformed updated_at must not hide that the
+    # snapshot has actually expired (the generator stopped days ago).
+    try:
+        mtime = int(os.stat(path).st_mtime)
+    except OSError:
+        mtime = None
+    m_age = max(0, now - mtime) if mtime is not None else None
+    m_note = f"file mtime {_fmt_age(m_age)} old" if m_age is not None else ""
+    m_extra = f"; {m_note}" if m_note else ""
+    stale = m_age is not None and m_age > SNAPSHOT_STALE_SECONDS
     if not updated_at:
-        return ("snapshot: unreadable (no updated_at in header)",
-                "shared-context snapshot header has no usable updated_at")
+        line = f"snapshot: unreadable (no updated_at in header{m_extra})"
+        msg = "shared-context snapshot header has no usable updated_at"
+        if m_note:
+            msg += f" ({m_note})"
+        if stale:
+            msg += (" and the file is stale (> 12h) — expired; refresh the "
+                    "snapshot and write updated_at: <ISO-8601>")
+        else:
+            msg += (" — refresh the generator so it writes "
+                    "updated_at: <ISO-8601>")
+        return (line, msg)
     try:
         ts = datetime.fromisoformat(
             updated_at.replace("Z", "+00:00")).timestamp()
     except ValueError:
-        return ("snapshot: unreadable (updated_at is not ISO-8601)",
-                "shared-context snapshot updated_at is not parseable: "
-                f"{updated_at[:40]}")
+        line = f"snapshot: unreadable (updated_at is not ISO-8601{m_extra})"
+        msg = ("shared-context snapshot updated_at is not parseable: "
+               f"{updated_at[:40]}")
+        if m_note:
+            msg += f" ({m_note})"
+        if stale:
+            msg += (" and the file is stale (> 12h) — expired; refresh the "
+                    "snapshot with a valid updated_at: <ISO-8601>")
+        return (line, msg)
     age = max(0, now - int(ts))
     ver = f"v{version}" if version else "unversioned"
     line = f"snapshot: {ver}, {_fmt_age(age)} old"
@@ -10042,6 +10122,144 @@ def _origin_for_display(url):
         return "(unreadable)"
 
 
+_FEATURE_FIELDS = ("client_identity", "instant_commands", "notify_lifecycle",
+                   "typing_keepalive", "typing_max_secs", "reply_text_limit")
+
+
+def _feature_settings(env=None):
+    """The resolved feature switches exactly as health reports them,
+    from `env` (default: this process's environment)."""
+    return {
+        "client_identity": _identity_enabled(env),
+        "instant_commands": _instant_commands_enabled(env),
+        "notify_lifecycle": _notify_lifecycle_enabled(env),
+        "typing_keepalive": _typing_keepalive_secs(env),
+        "typing_max_secs": _typing_max_secs(env),
+        "reply_text_limit": _reply_text_limit(env),
+    }
+
+
+def _format_feature_settings(settings):
+    """One-line rendering shared by health's features lines and drift output."""
+    def on(flag):
+        return "on" if flag else "off"
+    keep = settings["typing_keepalive"]
+    typing = (f"{keep:g}s (max {settings['typing_max_secs']:g}s)"
+              if keep else "off")
+    return ("client_identity=" + on(settings["client_identity"])
+            + " instant_commands=" + on(settings["instant_commands"])
+            + " notify_lifecycle=" + on(settings["notify_lifecycle"])
+            + f" typing_keepalive={typing}"
+            + f" reply_limit={settings['reply_text_limit']}")
+
+
+def _feature_value_text(field, value):
+    if field in ("client_identity", "instant_commands", "notify_lifecycle"):
+        return "on" if value else "off"
+    if field == "typing_keepalive":
+        return "off" if value is None else f"{value:g}s"
+    if field == "typing_max_secs":
+        return f"{value:g}s"
+    return str(value)
+
+
+def _load_feature_snapshot(path):
+    """(ts, env) from a driver feature snapshot, or None when unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    ts, env = data.get("ts"), data.get("env")
+    if (isinstance(ts, bool) or not isinstance(ts, int)
+            or not isinstance(env, dict)):
+        return None
+    clean = {str(k): str(v) for k, v in env.items()
+             if isinstance(k, str) and isinstance(v, (str, int, float))}
+    return ts, clean
+
+
+def _hook_feature_source(state_dir, now):
+    """(age, settings) of a live hook-definition snapshot, or None."""
+    loaded = _load_feature_snapshot(
+        os.path.join(state_dir, HOOK_FEATURES_NAME))
+    if loaded is None:
+        return None
+    ts, env = loaded
+    age = max(0, now - ts)
+    if age > HOOK_FEATURES_FRESH_SECS:
+        return None
+    return age, _feature_settings(env)
+
+
+def _daemon_feature_source(state_dir, now):
+    """(age, settings) of the resident daemon when its heartbeat is fresh
+    and its last status is not `stopped`, else None."""
+    hb = os.path.join(state_dir, DAEMON_HEARTBEAT_NAME)
+    try:
+        hb_age = now - int(os.stat(hb).st_mtime)
+    except OSError:
+        return None
+    if hb_age > DAEMON_HEARTBEAT_STALE_SECS:
+        return None
+    try:
+        with open(os.path.join(state_dir, DAEMON_STATUS_NAME),
+                  encoding="utf-8") as f:
+            status = json.load(f)
+        if isinstance(status, dict) and status.get("poll") == "stopped":
+            return None
+    except (OSError, ValueError):
+        pass
+    loaded = _load_feature_snapshot(
+        os.path.join(state_dir, DAEMON_FEATURES_NAME))
+    if loaded is None:
+        return None
+    ts, env = loaded
+    return max(0, now - ts), _feature_settings(env)
+
+
+def _driver_feature_report(state_dir, now):
+    """(lines, warnings) for the feature-switch drift check.
+
+    The hook definition and the resident daemon each record the ILINK_*
+    switches they actually ran with; comparing them with this health
+    process (and with each other) catches the case where a switch such
+    as ILINK_INSTANT_COMMANDS is enabled in one place but missing from
+    the other — the feature silently runs off for whoever lacks it.
+    Informational lines appear only when a live snapshot exists; a
+    mismatch is a real warning (exit 1)."""
+    lines, warnings = [], []
+    sources = [("this health process", _feature_settings())]
+    hook = _hook_feature_source(state_dir, now)
+    if hook is not None:
+        age, settings = hook
+        lines.append("hook features: " + _format_feature_settings(settings)
+                     + f" (recorded {_fmt_age(age)} ago)")
+        sources.append(("hook definition", settings))
+    daemon = _daemon_feature_source(state_dir, now)
+    if daemon is not None:
+        age, settings = daemon
+        lines.append("daemon features: " + _format_feature_settings(settings)
+                     + f" (recorded {_fmt_age(age)} ago)")
+        sources.append(("daemon", settings))
+    diffs = []
+    for field in _FEATURE_FIELDS:
+        values = [(label, src[field]) for label, src in sources]
+        shown = {_feature_value_text(field, value) for _, value in values}
+        if len(shown) > 1:
+            detail = ", ".join(f"{label}={_feature_value_text(field, value)}"
+                               for label, value in values)
+            diffs.append(f"{field} ({detail})")
+    if diffs:
+        warnings.append(
+            "feature config drift: " + "; ".join(diffs)
+            + " — keep the ILINK_* switches the same in the hook definition, "
+              "the daemon unit and the shell running health")
+    return lines, warnings
+
+
 def _health_settings_lines():
     """Two informational lines for health: where API calls go, and what the
     opt-in and tunable switches of this install resolve to. Never a warning
@@ -10061,16 +10279,8 @@ def _health_settings_lines():
                 note = " (saved baseurl refused)"
             elif clean != DEFAULT_BASE_URL:
                 note = " (from the login)"
-
-    def on(flag):
-        return "on" if flag else "off"
-    keep = _typing_keepalive_secs()
-    typing = f"{keep:g}s (max {_typing_max_secs():g}s)" if keep else "off"
     return [f"api: {_origin_for_display(origin)}{note}",
-            "features: client_identity=" + on(_identity_enabled())
-            + " instant_commands=" + on(_instant_commands_enabled())
-            + " notify_lifecycle=" + on(_notify_lifecycle_enabled())
-            + f" typing_keepalive={typing} reply_limit={_reply_text_limit()}"]
+            "features: " + _format_feature_settings(_feature_settings())]
 
 
 def cmd_health(offline=False):
@@ -10246,6 +10456,12 @@ def cmd_health(offline=False):
     try:
         lines.extend(_health_settings_lines())
     except Exception:  # noqa: BLE001 - information only; never costs the verdict
+        pass
+    try:
+        feat_lines, feat_warns = _driver_feature_report(state_dir, now)
+        lines.extend(feat_lines)
+        warnings.extend(feat_warns)
+    except Exception:  # noqa: BLE001 - never costs the verdict
         pass
     try:
         with open(os.path.join(BRIDGE, "unknown_senders.json"), encoding="utf-8") as f:

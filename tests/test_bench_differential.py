@@ -265,6 +265,17 @@ class SnapshotScopeTest(unittest.TestCase):
             self.assertFalse(any(p.search(other)
                                  for p in differential.NEW_STATE), other)
 
+    def test_feature_snapshots_are_new_state_not_a_comparison(self):
+        for name in ("ilink-hook-features.json",
+                     "ilink-daemon-features.json"):
+            self.assertTrue(any(p.search(f"state/{name}")
+                                for p in differential.NEW_STATE), name)
+        for other in ("ilink-other-features.json",
+                      "ilink-hook-features.json.bak",
+                      "hook-features.json"):
+            self.assertFalse(any(p.search(other)
+                                 for p in differential.NEW_STATE), other)
+
 
 if __name__ == "__main__":
     unittest.main()

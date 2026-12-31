@@ -180,6 +180,17 @@ class HybridDaemonTest(unittest.TestCase):
         with open(os.path.join(self.state, "ilink-daemon-status.json")) as f:
             self.assertEqual(json.load(f)["poll"], "stopped")
 
+    def test_daemon_records_feature_switch_snapshot(self):
+        ilink.api = make_fake_server([], self.calls)
+        with mock.patch.dict(os.environ, {"ILINK_INSTANT_COMMANDS": "1"}):
+            self.run_daemon_once()
+        path = os.path.join(self.state, "ilink-daemon-features.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["driver"], "daemon")
+        self.assertIsInstance(data["ts"], int)
+        self.assertEqual(data["env"]["ILINK_INSTANT_COMMANDS"], "1")
+
     def test_once_media_deferred_then_fetched(self):
         # Poll must not download (the old flow blocked the round for
         # up to 4 x 60s per item); the daemon fetches after landing +

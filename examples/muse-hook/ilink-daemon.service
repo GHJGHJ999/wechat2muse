@@ -32,6 +32,18 @@ StartLimitBurst=10
 Type=simple
 WorkingDirectory=/path/to/wechat-ilink-muse-bridge
 Environment=ILINK_DATA_DIR=/path/to/wechat-ilink-data
+# Feature switches: a systemd service does NOT inherit the hook
+# definition's environment. Any ILINK_* switch set for the hook
+# (ILINK_INSTANT_COMMANDS, ILINK_NOTIFY_LIFECYCLE, ILINK_TYPING_*,
+# ILINK_REPLY_TEXT_LIMIT, ILINK_CLIENT_IDENTITY) must be repeated here
+# or it falls back to its default in the daemon. `ilink.py health`
+# records both sides and warns as feature config drift when they differ.
+#Environment=ILINK_CLIENT_IDENTITY=1
+#Environment=ILINK_INSTANT_COMMANDS=1
+#Environment=ILINK_NOTIFY_LIFECYCLE=1
+#Environment=ILINK_TYPING_KEEPALIVE=5
+#Environment=ILINK_TYPING_MAX_SECS=300
+#Environment=ILINK_REPLY_TEXT_LIMIT=4000
 # Egress proxy: a systemd service does NOT inherit the agent shell's
 # proxy environment. If polling fails with SSL WRONG_VERSION_NUMBER
 # while hooks and manual commands poll fine on the same machine, the

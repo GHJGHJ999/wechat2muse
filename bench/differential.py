@@ -345,6 +345,9 @@ INTERNAL = [re.compile(p) for p in (
 # the format and lifecycle of the 1.5 typing-session record).
 NEW_STATE = [re.compile(p) for p in (
     r"(^|/)typing_session\.json$",
+    # 1.5 config-drift snapshots written by the hook script / daemon
+    # (read by health only; they record resolved feature switches).
+    r"(^|/)ilink-(hook|daemon)-features\.json$",
 )]
 
 
