@@ -235,6 +235,10 @@ CDN_BASE_URL = _endpoint_from_env("ILINK_CDN_BASE_URL", DEFAULT_CDN_BASE_URL)
 
 # MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
 ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
+# Text the worker gets for a voice note that had no transcript and whose
+# audio never downloaded (fetch-media gave up on it). Without it the agent
+# saw an empty message; the placeholder keeps the message visible.
+VOICE_UNAVAILABLE_TEXT = "[语音消息：无法获取语音内容，请让对方改用文字或重发]"
 ITEM_KEY = {2: "image_item", 3: "voice_item", 4: "file_item", 5: "video_item"}
 
 
@@ -384,6 +388,13 @@ def _validate_upload_url(url):
     return _validate_media_url(url, allowed_hosts=None)
 
 
+def _url_without_query(url):
+    """Scheme, host and path only, for error text. A CDN query string
+    carries the download token (encrypted_query_param), so it must not
+    reach stderr, the service journal or a log line."""
+    return url.split("#", 1)[0].split("?", 1)[0]
+
+
 def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
                     total_timeout=None):
     """GET url, optionally resuming from byte offset `start`.
@@ -431,7 +442,8 @@ def _http_get_range(url, start=0, timeout=60, limit=None, on_progress=None,
                 final_url = None
         if final_url and final_url != url and not _validate_media_url(final_url):
             raise urllib.error.URLError(
-                f"redirect to disallowed URL: {final_url[:120]}")
+                "redirect to disallowed URL: "
+                f"{_url_without_query(final_url)[:120]}")
         status = r.status
         total = None
         cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
@@ -941,6 +953,8 @@ def _fetch_media_file_locked(path, heartbeat=None, should_stop=None):
                 entry.pop("media_item", None)
                 entry.pop("media_next_retry_at", None)
                 entry["media_status"] = "failed"
+                if entry.get("kind") == "voice" and not entry.get("text"):
+                    entry["text"] = VOICE_UNAVAILABLE_TEXT
                 failed += 1
             else:
                 # Keep the descriptor: the network may recover, and a
@@ -3897,6 +3911,14 @@ def _acquire_bind_driver_lock(state_dir, timeout=120):
     return _daemon_acquire_driver_lock(state_dir, timeout=timeout)
 
 
+def _bind_scanner_only_enabled():
+    """ILINK_BIND_SCANNER_ONLY=1 (also true / yes / on): the bind window
+    admits only the account that scanned the login QR code. Unset, the
+    first sender in the window becomes the owner, as before."""
+    return (os.environ.get("ILINK_BIND_SCANNER_ONLY", "").strip().lower()
+            in _ON_WORDS)
+
+
 def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
     """Open one owner-binding window and wait for the first message.
 
@@ -3989,6 +4011,16 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
                   "unreadable; inspect or restore it first, or "
                   "re-run with --force", flush=True)
             return 1
+        scanner_only = _bind_scanner_only_enabled()
+        scanner = s.get("ilink_user_id") if scanner_only else None
+        if scanner_only and not (isinstance(scanner, str) and scanner):
+            # Strict mode has to match against the scanned account. With
+            # no id recorded, a window would hand ownership to the first
+            # stranger who writes, so refuse until a fresh login records it.
+            print("BIND_NO_SCANNER: ILINK_BIND_SCANNER_ONLY is set but this "
+                  "session has no scanned account id; log in again first",
+                  flush=True)
+            return 1
         wait_secs = max(0, int(wait_secs))
         print(f"BIND_WAITING:{wait_secs}", flush=True)
         # Monotonic: the window is exactly wait_secs long whatever the
@@ -4018,6 +4050,12 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, force=False):
                     continue
                 sender = m.get("from_user_id")
                 if not sender:
+                    continue
+                if scanner_only and str(sender) != scanner:
+                    # Strict mode: only the scanned account may claim the
+                    # window. Anyone else is queued for approval, the same
+                    # as a late sender in the default mode.
+                    note_unknown_sender(sender)
                     continue
                 if winner is None:
                     winner = sender
@@ -7209,7 +7247,8 @@ def _mark_send_ledger_sent(key, client_id, to=None, kind=None,
 
 def _classify_send_response(data, require_message_id=False):
     """Shared send/proactive outcome rule: 'ok' | 'token_expired' | 'app_error'.
-    code -14 is always token expiry; code != 0 is an application failure.
+    code -14 is always token expiry; code != 0 or a non-zero errcode is an
+    application failure.
     When require_message_id is set (media sends), a code-0 response with
     no message_id is also an application failure, not a success.
     Contract note (S5, decided 2026-11-23, issue #8): text sends now
@@ -7227,6 +7266,12 @@ def _classify_send_response(data, require_message_id=False):
         # -14 in code, ret or errcode (see "API error codes").
         return "token_expired"
     if data.get("code", 0) != 0:
+        return "app_error"
+    if _num(data.get("errcode")) not in (None, 0):
+        # Community fork NewFuture 3.3.1: a non-zero numeric errcode is a
+        # refusal even with HTTP 200, a zero or missing ret, and a message_id
+        # in the body. Only real numbers count, as for every other code key.
+        # ret keeps its own precedence (see _proactive_needs_tokenless_retry).
         return "app_error"
     if require_message_id and not data.get("message_id"):
         return "app_error"
@@ -7257,6 +7302,9 @@ def _proactive_needs_tokenless_retry(data, require_message_id=False):
     if outcome == "app_error":
         # Only a code-0 app error (silent drop / missing message_id)
         # is worth a tokenless retry; a non-zero code is permanent.
+        # A non-zero errcode with no message_id keeps the retry it had
+        # before errcode was checked: a stale-token signature may arrive
+        # in errcode as well as in ret, and the retry is what rescues it.
         # A non-dict response cannot prove permanence either, so it
         # retries too — only a dict with a non-zero code refuses.
         return (not isinstance(data, dict)

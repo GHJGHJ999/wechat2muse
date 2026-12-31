@@ -354,6 +354,7 @@ python3 ilink.py health              # api: / features: / QR login: の 3 行も
 | `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | 待機中の worker がキューを確認する間隔 / マーカーを更新する間隔（秒） |
 | `ILINK_CLIENT_IDENTITY` | 有効 | `0` で 1.5 以前の通信形式に戻します |
 | `ILINK_LOGIN_VERIFY_PIN` | 無効 | `1` でログイン時にスマホの PIN 確認を強制するようサーバーに求めます（公式クライアントの `verifyPin` 相当）。WeChat はバインド時に PIN を求める予定と案内しています |
+| `ILINK_BIND_SCANNER_ONLY` | 無効 | `1` で `bind` の受付窓口を、ログイン時に QR をスキャンしたアカウントだけに限定します。ほかの送信者のメッセージは承認待ちに入ります。スキャンしたアカウント ID が記録されていない場合は窓口を開かず拒否します（`BIND_NO_SCANNER`） |
 | `ILINK_CONNECT_TIMEOUT` | 10 | 新しい接続の確立（TCP、https では TLS も）に許す秒数、1–60。リクエスト自体のタイムアウトは変わりません |
 | `ILINK_CONNECT_HEDGE` | 有効 | `0` でアドレスを 1 つずつ、リクエスト全体のタイムアウトで試す従来の動作に戻します |
 

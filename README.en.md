@@ -367,6 +367,7 @@ python3 ilink.py health              # now also prints api: / features: / QR log
 | `ILINK_WARM_POLL` / `ILINK_WARM_HEARTBEAT` | 0.25 / 5 | seconds between queue checks / marker refreshes of a warm worker |
 | `ILINK_CLIENT_IDENTITY` | on | `0` restores the pre-1.5 wire format |
 | `ILINK_LOGIN_VERIFY_PIN` | off | `1` asks the server to require the phone PIN at login (the official client's `verifyPin`); WeChat has announced it will require the PIN when binding |
+| `ILINK_BIND_SCANNER_ONLY` | off | `1` makes the `bind` window admit only the account that scanned the login QR code; other senders are queued for approval. Without a recorded scanned id the window is refused (`BIND_NO_SCANNER`) |
 | `ILINK_CONNECT_TIMEOUT` | 10 | seconds a new connection may take to connect (TCP, and TLS for https), 1–60; the request keeps its own timeout |
 | `ILINK_CONNECT_HEDGE` | on | `0` goes back to connecting address by address with the whole request timeout |
 

@@ -331,6 +331,56 @@ class MediaDeferredTest(unittest.TestCase):
         with open(path) as f:
             self.assertEqual(f.read(), "{broken")
 
+    def test_voice_failed_download_gets_placeholder(self):
+        # A voice note with no transcript whose audio never downloads
+        # reaches the worker as a visible placeholder, not as an empty
+        # message (openclaw-weixin 3.3.2 behaviour).
+        ilink.download_media_item = lambda item, t, *a, **k: (None, "no_aes_key")
+        self.write_pending([pending_entry(
+            kind="voice", media_type=3, media_item=VOICE_ITEM, text="",
+            media_attempts=ilink.MEDIA_FETCH_MAX_ATTEMPTS - 1)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ilink.cmd_fetch_media([]), 0)
+        entry = self.read_batch()["msgs"][0]
+        self.assertEqual(entry["media_status"], "failed")
+        self.assertEqual(entry["text"], ilink.VOICE_UNAVAILABLE_TEXT)
+        self.assertNotIn("media_item", entry)
+
+    def test_voice_with_transcript_keeps_its_text_when_download_fails(self):
+        ilink.download_media_item = lambda item, t, *a, **k: (None, "no_aes_key")
+        self.write_pending([pending_entry(
+            kind="voice", media_type=3, media_item=VOICE_ITEM, text="hello?",
+            media_attempts=ilink.MEDIA_FETCH_MAX_ATTEMPTS - 1)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ilink.cmd_fetch_media([]), 0)
+        entry = self.read_batch()["msgs"][0]
+        self.assertEqual(entry["media_status"], "failed")
+        self.assertEqual(entry["text"], "hello?")
+
+    def test_image_failed_download_gets_no_placeholder(self):
+        ilink.download_media_item = lambda item, t, *a, **k: (None, "no_aes_key")
+        self.write_pending([pending_entry(
+            media_attempts=ilink.MEDIA_FETCH_MAX_ATTEMPTS - 1)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ilink.cmd_fetch_media([]), 0)
+        entry = self.read_batch()["msgs"][0]
+        self.assertEqual(entry["media_status"], "failed")
+        self.assertNotIn("text", entry)  # media kinds keep their shape
+
+    def test_voice_retry_wait_is_not_yet_a_placeholder(self):
+        # Only the terminal failure carries the placeholder; a voice
+        # note that may still download keeps its descriptor and no text.
+        ilink.download_media_item = lambda item, t, *a, **k: (None, "no_aes_key")
+        self.write_pending([pending_entry(
+            kind="voice", media_type=3, media_item=VOICE_ITEM, text="",
+            media_attempts=0)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ilink.cmd_fetch_media([]), 0)
+        entry = self.read_batch()["msgs"][0]
+        self.assertEqual(entry["media_status"], "retry_wait")
+        self.assertFalse(entry.get("text"))  # no placeholder yet
+        self.assertIn("media_item", entry)
+
 
 if __name__ == "__main__":
     unittest.main()
