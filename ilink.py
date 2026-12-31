@@ -194,6 +194,9 @@ SEND_LEDGER_INTENT_TTL = 7 * 86400  # unconfirmed intent entries are kept 7 days
 SEND_LEDGER_SENT_TTL = 30 * 86400  # confirmed sent entries are kept 30 days: a late retry of the same key must still see SEND_ALREADY_SENT instead of re-sending
 SEND_LEDGER_UNKNOWN_TTL = 30 * 86400  # 'unknown' entries (sent but never confirmed, or an expired intent whose client_id was reused) are kept 30 days, aligned with sent: inside the window a retry reuses the client_id, past it a fresh one is issued like an expired sent entry (review 2026-12-15, round 4, H-06)
 LEDGER_CORRUPT_STATE_FILE = os.path.join(BRIDGE, "ledger_corrupt.json")  # health writes this status bit while the send ledger is corrupt, so the hook/keeper alert chain can see it without parsing health output (round 4, M-13); removed once the ledger loads cleanly again
+SEND_APP_ERROR_STREAK_FILE = os.path.join(BRIDGE, "send_app_error_streak.json")  # consecutive app_error audit rows across send invocations (each ilink.py send is its own process); written by _audit_send, never a correctness gate for sending
+DOWNLINK_DEAD_STATE_FILE = os.path.join(BRIDGE, "downlink_dead.json")  # alert marker the hook watches while consecutive app_error is at threshold — same shape as LEDGER_CORRUPT_STATE_FILE (issue #23); removed on the next ok
+SEND_APP_ERROR_ALERT_THRESHOLD = 5  # consecutive app_error rows before the downlink is treated as dead and the owner is alerted once
 DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message_id -> {to, client_id, at, kind}: sent, echo not yet seen
 DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")  # inter-process lock for delivery_pending read-modify-write (round 4, M-12)
 DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
@@ -2332,13 +2335,18 @@ UPDATE_MANIFEST_FILE = os.path.join(BRIDGE, "update_manifest.json")
 UPDATE_BACKUP_KEEP = 10  # .bak-* files kept per target; older pruned
 
 
-def _release_sha256(head, filename):
+_RELEASE_UNSET = object()
+
+
+def _release_sha256(head, filename, release=_RELEASE_UNSET):
     """Return the <filename> sha256 published in the release notes
     for <head>, or None when the notes carry none. Same parsing as
     _release_ilink_sha256 (case-insensitive label, last match wins),
     reused so hook scripts and AGENTS.md get the same hash check as
-    ilink.py (review 2026-12-15, H-13)."""
-    rel = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    ilink.py (review 2026-12-15, H-13). When <release> is provided
+    (including None), use it directly instead of re-fetching."""
+    rel = (_github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+           if release is _RELEASE_UNSET else release)
     body = (rel or {}).get("body") or ""
     found = re.findall(re.escape(filename) + r"\s+sha256:\s*([0-9a-fA-F]{64})",
                        body, re.IGNORECASE)
@@ -2347,7 +2355,7 @@ def _release_sha256(head, filename):
     return None
 
 
-def _release_ilink_sha256(head):
+def _release_ilink_sha256(head, release=_RELEASE_UNSET):
     """Return the ilink.py sha256 published in the release notes for
     <head>, or None when the notes carry none. The notes are the only
     channel: the compare API lists changed files but no hashes. A
@@ -2356,7 +2364,7 @@ def _release_ilink_sha256(head):
     the LAST one wins — the release-notes template puts the current
     version's hash last, so an older hash quoted earlier in a
     changelog must not shadow it."""
-    return _release_sha256(head, "ilink.py")
+    return _release_sha256(head, "ilink.py", release=release)
 HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
                      "ilink-dispatch.sh", "ilink-keeper.sh",
                      "ilink-pending-watchdog.sh")
@@ -2364,10 +2372,13 @@ HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
 # 30 minutes means ~360 missed runs — a near-zero false-positive
 # signal, checked by a 15-minute cron.
 WATCHDOG_MAX_AGE_MINS = 30
-# Typing-ticket warmup: cached tickets live 9 minutes (540s). A warmup
-# run refreshes a ticket only once it is older than 7 minutes, so a
-# 5-minute cron never double-refreshes inside the TTL.
-WARM_TYPING_MIN_AGE_SECS = 420
+# Typing-ticket warmup: cached tickets live 9 minutes (540s), and the
+# 2-minute dispatcher with a 300s interval runs warm-typing every 6
+# minutes (360s). Refreshing once a ticket is older than 2.5 minutes
+# (150s) guarantees 150 + 360 = 510s < 540s, closing the 3-minute
+# expiry blind spot while still skipping redundant back-to-back calls
+# within 2.5 minutes.
+WARM_TYPING_MIN_AGE_SECS = 150
 # Hybrid poll daemon (`ilink.py daemon`): the daemon owns long-polling
 # and landing batches; the hook keeps wake/alert/self-check. The daemon
 # writes its own heartbeat (mtime) and a status JSON into the hook
@@ -2385,6 +2396,9 @@ DAEMON_LOCK_WEDGED_SECS = 120  # hook: driver lock held this long with no
 DAEMON_STATUS_MAX_AGE_SECS = 120  # hook: daemon status older than this
 # is stale/unknown, never acted on (fix4 M-17)
 DAEMON_PENDING_WAIT_SECS = 2  # poll pause while a batch sits unclaimed
+STALE_PROCESSING_SECS = 600  # recycle ilink-processing.json after 10 min without completion
+STALE_PROCESSING_TOUCH_GRACE_SECS = 60  # never recycle a processing file touched within 60s
+DAEMON_STUCK_RECYCLED_NAME = "ilink-stuck-recycled"  # marker for hook to record stuck_since
 DAEMON_TOKEN_EXPIRED_SLEEP_SECS = 60  # wait between rounds when logged out
 DAEMON_TOKEN_STALE_SLEEP_SECS = 10  # wait between rounds inside the -14 backoff window
 DAEMON_POLL_ERROR_BACKOFF_MAX_SECS = 30
@@ -2685,7 +2699,16 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         # not bumped to the tag refuses to install.
         print("UPDATE_FAILED:verify:version_mismatch")
         return 1
-    published_hash = _release_ilink_sha256(head)
+    release_meta = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    if release_meta is None:
+        # The release metadata could not be fetched at all (network
+        # down, proxy missing, API rate-limited): say so instead of
+        # hash_missing, which means "fetched the notes but they carry
+        # no hash". Conflating the two sent #29 down the wrong path
+        # (the notes did publish a hash; the fetch had failed).
+        print("UPDATE_FAILED:verify:release_fetch_failed")
+        return 1
+    published_hash = _release_ilink_sha256(head, release=release_meta)
     if not published_hash:
         # Mandatory since round 3: a release that does not publish a
         # hash refuses to install. Our release process always prints
@@ -2790,7 +2813,7 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     for kind, target, content in plan:
         if kind in HOOK_SCRIPT_FILES or kind == "AGENTS.md.new":
             label = kind if kind in HOOK_SCRIPT_FILES else "AGENTS.md"
-            expected = _release_sha256(head, label)
+            expected = _release_sha256(head, label, release=release_meta)
             if expected is None:
                 print(f"WARNING: no {label} sha256 published in the "
                       "release notes; installing unverified against "
@@ -3713,18 +3736,29 @@ def _release_bind_lock(lock):
 
 def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
     """Send one welcome bubble. Network failures retry once with the SAME
-    client_id (same rule as cmd_send); application failures do not retry."""
+    client_id (same rule as cmd_send); application failures do not retry.
+    Every attempt is audited like any other send (issue #23: the welcome
+    path used to leave no audit row, so a failed bubble was invisible —
+    the reporter could only see BIND_WELCOME_FAILED with no detail).
+    Network exceptions are audited per attempt, like
+    _send_with_network_retry does for the four send commands."""
     for attempt in (1, 2):
         try:
+            t0 = time.time()
             data = _send_raw(to_user_id, context_token, text, token,
                              client_id=client_id)
         except Exception as e:
+            _audit_send("send", to_user_id, client_id, "exception",
+                        error=type(e).__name__, attempt=attempt)
             if attempt == 1:
                 time.sleep(1)
                 continue
             print(f"BIND_SEND_ERROR:{e}", file=sys.stderr, flush=True)
             return False, None
         outcome = _classify_send_response(data, require_message_id=True)
+        _audit_send("send", to_user_id, client_id, outcome,
+                    elapsed_ms=int((time.time() - t0) * 1000),
+                    attempt=attempt)
         if outcome == "ok":
             # The server accepted the bubble: clear the stale marker
             # here (round 4, L-07) — the caller must not have to.
@@ -4187,11 +4221,14 @@ def _note_longpoll_hint(data):
 #   2. A pooled connection is reused only while young (HTTP_IDLE_REUSE_SECS)
 #      and only if the peer has not closed it — probed before the request
 #      is written, so the common stale-connection case never fails at all.
-#   3. Anything unusual — a proxy configured for the host, a 3xx answer, a
-#      non-http(s) URL — takes the original urlopen path, so behaviour
-#      there is exactly what it always was.
+#   3. Anything unusual — a proxy configured for the host, a non-http(s)
+#      URL, credentials in the URL — takes the legacy urllib path, which
+#      api() runs through _API_OPENER (urlopen's handlers, redirects
+#      refused). A 3xx answer is never followed on either path (issue
+#      #21): it surfaces as HTTPError, because a redirect would re-send
+#      the bot token to the Location host.
 #   4. Failures surface as the same exception types urlopen raised
-#      (URLError for connect/send errors, HTTPError for status >= 400,
+#      (URLError for connect/send errors, HTTPError for status >= 300,
 #      TimeoutError / http.client errors from the response phase), so every
 #      existing `except` clause and _is_transient_upload_error keep
 #      working.
@@ -4212,7 +4249,7 @@ _ssl_ctx = None
 
 
 class _LegacyHttp(Exception):
-    """Internal: this call must take the plain urlopen path."""
+    """Internal: this call must take the legacy urllib path (see api())."""
 
 
 class _StaleConnection(Exception):
@@ -4607,7 +4644,7 @@ def _exchange(conn, method, target, data, hdrs, timeout, retryable):
 
 def _http_json(method, url, data, hdrs, timeout, idempotent):
     """JSON request over the pool. Raises _LegacyHttp for calls that
-    must take the plain urlopen path (see the rules above)."""
+    must take the legacy urllib path (see the rules above)."""
     parts = urllib.parse.urlsplit(url)
     scheme, host = parts.scheme, parts.hostname
     if (scheme not in ("http", "https") or not host
@@ -4647,9 +4684,10 @@ def _http_json(method, url, data, hdrs, timeout, idempotent):
         _POOL.give(key, conn)
     else:
         _close_quietly(conn)
-    if 300 <= status < 400:
-        raise _LegacyHttp  # urlopen follows redirects; keep its rules
-    if status >= 400:
+    if status >= 300:
+        # Never followed (issue #21): the request carries the bot token and
+        # a redirect would re-send it to the Location host. A 3xx is a
+        # failure, raised the same way _API_OPENER raises a refused redirect.
         raise urllib.error.HTTPError(url, status, reason, resp_headers,
                                      io.BytesIO(payload))
     return _loads_server_json(payload)
@@ -4776,6 +4814,29 @@ def _api_base_url():
     return _session_baseurl() or BASE_URL
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every HTTP redirect for api() calls (issue #21).
+
+    urllib's default opener follows 301/302/303/307/308 and keeps the
+    Authorization header across hosts (and allows https -> http
+    downgrade). api() always carries the bot_token, so a redirect
+    issued by a compromised or misconfigured ilinkai server would
+    leak the token to a third party. The iLink API never legitimately
+    redirects, so any redirect is a failure: refuse it and let the
+    HTTPError surface to the caller, which treats it as a transient
+    API failure. A post-hoc final-URL re-check (the _http_get_range
+    approach) cannot fix this: by the time the final URL is seen,
+    the redirected request — header included — has already gone out.
+    """
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Module-level opener for api(): same default handlers as urlopen,
+# except redirects are refused outright (see _NoRedirectHandler).
+_API_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def api(method, path, body=None, token=None, timeout=40, base_url=None):
     if base_url is None:
         base_url = (BASE_URL if path.startswith(_LOGIN_PATH_PREFIXES)
@@ -4791,7 +4852,8 @@ def api(method, path, body=None, token=None, timeout=40, base_url=None):
         HTTP_STATS["legacy"] += 1
         req = urllib.request.Request(url, data=data, headers=hdrs,
                                      method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        # Legacy path: same handlers as urlopen, redirects refused (#21).
+        with _API_OPENER.open(req, timeout=timeout) as r:
             return _loads_server_json(r.read())
 
 
@@ -5150,7 +5212,10 @@ def _follow_login_redirect(redirect):
                     redirect, allowed_hosts=("ilinkai.weixin.qq.com",)):
                 return {}
             req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            # An iLink API call like any other: _API_OPENER refuses a
+            # redirect (issue #21). Plain urlopen would follow a 3xx to any
+            # host and parse that host's reply as login state.
+            with _API_OPENER.open(req, timeout=35) as resp:
                 return json.loads(resp.read().decode())
         return api("GET", redirect, timeout=35)
     except Exception:
@@ -6066,9 +6131,16 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
         # is best-effort evidence, never a correctness gate for sending,
         # and holding a lock across a trim would risk blocking sends on
         # logging. Rows lost here never change a send outcome.
-        _append_capped_log(SEND_AUDIT_FILE,
-                           json.dumps(entry, ensure_ascii=False) + "\n",
-                           SEND_AUDIT_CAP)
+        try:
+            _append_capped_log(SEND_AUDIT_FILE,
+                               json.dumps(entry, ensure_ascii=False) + "\n",
+                               SEND_AUDIT_CAP)
+        finally:
+            # Consecutive app_error tracking (issue #23): every send path
+            # (send/proactive/media/welcome) feeds the same streak through
+            # this one call. In a finally, so a failed log append cannot
+            # skip the streak; _note_send_outcome never raises.
+            _note_send_outcome(result)
     except Exception:
         pass
 
@@ -6741,6 +6813,75 @@ def _clear_ledger_corrupt():
         pass
 
 
+def _load_app_error_streak():
+    """Consecutive app_error count from the streak file. Fail-open
+    like _load_delivery_pending: a damaged file reads as 0 instead of
+    aborting a send — a lost count only delays the alert."""
+    try:
+        with open(SEND_APP_ERROR_STREAK_FILE) as f:
+            data = json.load(f)
+        n = int(data.get("consecutive", 0)) if isinstance(data, dict) else 0
+        return max(0, n)
+    except (FileNotFoundError, ValueError, OSError, TypeError):
+        return 0
+
+
+def _note_downlink_dead(consecutive):
+    """Set the downlink-dead alert marker (issue #23): the hook's
+    alert chain watches this file, same shape as
+    _note_ledger_corrupt. Only written when the marker does not
+    already exist, so `since` stays the first time the threshold
+    was reached. Best-effort."""
+    try:
+        if not os.path.exists(DOWNLINK_DEAD_STATE_FILE):
+            _atomic_write(DOWNLINK_DEAD_STATE_FILE,
+                          lambda f: json.dump(
+                              {"since": int(time.time()),
+                               "consecutive": consecutive}, f))
+    except Exception:
+        pass
+
+
+def _clear_downlink_dead():
+    """Clear the downlink-dead alert marker once a send succeeds
+    again (issue #23). Best-effort."""
+    try:
+        os.remove(DOWNLINK_DEAD_STATE_FILE)
+    except OSError:
+        pass
+
+
+def _note_send_outcome(result):
+    """Track consecutive app_error audit rows across send invocations
+    (issue #23: two reporters hit ret=0 silent drops and the bridge
+    only logged one app_error row per failed send, so the owner never
+    learned the downlink was dead). Counts audit rows, not logical
+    sends: a proactive send that fails twice (attempt 1 + tokenless
+    attempt 2) counts twice. Only app_error increments and ok resets;
+    every other result (refused, ledger_error, exception,
+    token_expired, ...) leaves the streak alone. At the threshold the
+    downlink-dead marker is set once; further failures do not
+    re-write it, and the next ok clears both the streak and the
+    marker, so the alert can fire again on a fresh streak.
+    Best-effort and never raises: a tracking failure must not change
+    the outcome of the send itself."""
+    if result not in ("app_error", "ok"):
+        return
+    try:
+        if result == "ok":
+            if os.path.exists(SEND_APP_ERROR_STREAK_FILE):
+                os.remove(SEND_APP_ERROR_STREAK_FILE)
+            _clear_downlink_dead()
+            return
+        streak = _load_app_error_streak() + 1
+        _atomic_write(SEND_APP_ERROR_STREAK_FILE,
+                      lambda f: json.dump({"consecutive": streak}, f))
+        if streak >= SEND_APP_ERROR_ALERT_THRESHOLD:
+            _note_downlink_dead(streak)
+    except Exception:
+        pass
+
+
 _ledger_lock_state = threading.local()
 
 
@@ -6934,6 +7075,8 @@ def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
     now = int(time.time())
     with _send_ledger_lock():
         book = _load_send_ledger()
+        if os.path.exists(LEDGER_CORRUPT_STATE_FILE):
+            _clear_ledger_corrupt()
         ent = book.get(key)
         if ent is not None and not isinstance(ent, dict):
             _audit_send("ledger", "", None, "ledger_entry_malformed",
@@ -7025,7 +7168,10 @@ def _mark_send_ledger_sent(key, client_id, to=None, kind=None,
     (usually) save it."""
     now = int(time.time())
     with _send_ledger_lock():
-        book = _prune_send_ledger(_load_send_ledger(), now,
+        raw_book = _load_send_ledger()
+        if os.path.exists(LEDGER_CORRUPT_STATE_FILE):
+            _clear_ledger_corrupt()
+        book = _prune_send_ledger(raw_book, now,
                                   keep_unconfirmed=True)
         ent = book.get(key)
         entry = {"client_id": client_id, "at": now,
@@ -8130,13 +8276,15 @@ def cmd_warm_typing():
 
     A cached typing_ticket lives 9 minutes (540s). When it expires, the
     next inbound message pays one extra getconfig round trip (~0.5s)
-    before "typing..." can light. This command refreshes each owner's
-    ticket once it is older than WARM_TYPING_MIN_AGE_SECS (7 min), so a
-    5-minute cron keeps tickets fresh without double-refreshing inside
-    the TTL. No indicator is shown — only the cache is refreshed.
-    Owners without a context_token are skipped; one owner's failure
-    never blocks the rest. Prints WARM_TYPING_OK:<refreshed> (0 when
-    everything was already fresh)."""
+    before "typing..." can light. The 2-minute dispatcher with a 300s
+    interval runs warm-typing every 6 minutes (360s), so refreshing
+    each owner's ticket once it is older than WARM_TYPING_MIN_AGE_SECS
+    (2.5 min / 150s) keeps 150 + 360 = 510s < 540s — eliminating the
+    3-minute expiry gap while still skipping redundant back-to-back
+    calls within 2.5 min. No indicator is shown — only the cache is
+    refreshed. Owners without a context_token are skipped; one owner's
+    failure never blocks the rest. Prints WARM_TYPING_OK:<refreshed>
+    (0 when everything was already fresh)."""
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -8421,6 +8569,73 @@ def _daemon_queue_count(state_dir):
             state_dir, "pending_corrupt",
             error=f"pending queue quarantined as {iso}")
         return 0
+
+
+def _daemon_recycle_stale_processing(state_dir, now=None):
+    """Hybrid-mode crash recovery for ilink-processing.json.
+
+    While the daemon holds the driver lock, ilink-watch.sh refuses to
+    recycle a stale processing file (fix4 H-08) so it cannot race
+    daemon batch landing. The daemon owns the lock, so it performs the
+    same recycle check here: require ctime > STALE_PROCESSING_SECS (10m)
+    and mtime >= STALE_PROCESSING_TOUCH_GRACE_SECS (60s, live worker
+    touch guard), and never overwrite a non-empty pending queue. Writes
+    DAEMON_STUCK_RECYCLED_NAME so the hook (sole writer of
+    alert-state.json) can record stuck_since and emit stuck_alert."""
+    proc = os.path.join(state_dir, "ilink-processing.json")
+    pending = os.path.join(state_dir, "ilink-pending.json")
+    if not os.path.exists(proc):
+        return False
+    if _daemon_queue_count(state_dir) > 0:
+        return False
+    try:
+        st = os.stat(proc)
+    except OSError:
+        return False
+    now_s = time.time() if now is None else float(now)
+    if (now_s - st.st_ctime) <= STALE_PROCESSING_SECS:
+        return False
+    if (now_s - st.st_mtime) < STALE_PROCESSING_TOUCH_GRACE_SECS:
+        return False
+    if not os.path.exists(pending):
+        try:
+            os.link(proc, pending)
+        except (FileExistsError, FileNotFoundError):
+            return False
+        except OSError:
+            if os.path.exists(pending):
+                return False
+            try:
+                os.replace(proc, pending)
+            except OSError:
+                return False
+        else:
+            try:
+                os.unlink(proc)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                try:
+                    os.unlink(pending)
+                except OSError:
+                    pass
+                return False
+    else:
+        if _daemon_queue_count(state_dir) > 0:
+            return False
+        try:
+            os.replace(proc, pending)
+        except OSError:
+            return False
+    _daemon_log(state_dir, "recovered stale processing file to pending")
+    try:
+        _atomic_write(
+            os.path.join(state_dir, DAEMON_STUCK_RECYCLED_NAME),
+            lambda f: f.write(str(max(1, int(now_s) - STALE_PROCESSING_SECS))),
+        )
+    except OSError:
+        pass
+    return True
 
 
 def _daemon_commit_pending_age(state_dir):
@@ -8984,6 +9199,8 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                 break
             _daemon_touch_heartbeat(state_dir)
             pending_n = _daemon_queue_count(state_dir)
+            if pending_n == 0 and _daemon_recycle_stale_processing(state_dir):
+                pending_n = _daemon_queue_count(state_dir)
             if pending_n > 0:
                 # A failed commit from the previous round leaves its
                 # payload staged while the batch sits unclaimed; the
@@ -10586,7 +10803,13 @@ def _newest_backup(target):
              if n.startswith(base) and os.path.isfile(os.path.join(d, n))]
     if not cands:
         return None
-    return max(cands, key=lambda p: os.stat(p).st_mtime)
+    # Equal mtimes are routine: the kernel stamps files from a coarse clock,
+    # so a backup and the pre-rollback copy written in the same tick tie.
+    # A pre-rollback copy is by definition the newest file on disk, so it
+    # wins a tie; without this the winner depended on directory order.
+    return max(cands, key=lambda p: (
+        os.stat(p).st_mtime_ns,
+        os.path.basename(p).startswith(base + "pre-rollback-")))
 
 
 def _export_legacy_stores():

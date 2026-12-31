@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from unittest import mock
 
@@ -108,9 +109,7 @@ class ValidateMediaUrlTest(unittest.TestCase):
 
             return Resp()
 
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
-        try:
+        with mock.patch.object(ilink._API_OPENER, "open", fake_urlopen):
             out = ilink._follow_login_redirect(
                 "https://ilinkai.weixin.qq.com/login/ok")
             self.assertEqual(out, {"status": "confirmed"})
@@ -124,8 +123,27 @@ class ValidateMediaUrlTest(unittest.TestCase):
             self.assertEqual(len(seen), 1)
             out = ilink._follow_login_redirect("//evil.example/x")
             self.assertEqual(out, {})
-        finally:
-            urllib.request.urlopen = orig
+
+    def test_login_redirect_never_follows_a_redirect(self):
+        # Issue #21: the login-redirect GET is an iLink API call. It must go
+        # through _API_OPENER (redirects refused), never plain urlopen. The
+        # tripwire records instead of raising, because _follow_login_redirect
+        # swallows exceptions.
+        plain = []
+
+        def tripwire(req, timeout=None):
+            plain.append(req.full_url)
+            raise AssertionError("plain urlopen used for a login redirect")
+
+        def refused(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 302, "Found", {}, None)
+
+        with mock.patch("urllib.request.urlopen", tripwire), \
+                mock.patch.object(ilink._API_OPENER, "open", refused):
+            out = ilink._follow_login_redirect(
+                "https://ilinkai.weixin.qq.com/login/ok")
+        self.assertEqual(out, {})
+        self.assertEqual(plain, [])
 
 
 class DownloadDisallowedUrlTest(unittest.TestCase):

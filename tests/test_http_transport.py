@@ -10,15 +10,17 @@ a self-signed TLS server, not mocks):
 - the request on the wire is what urlopen sent (method, target incl. query,
   JSON body, auth headers, User-Agent, Content-Length);
 - failures surface as the exception types urlopen raised (URLError for
-  connect/send errors and TLS verification, HTTPError for status >= 400,
+  connect/send errors and TLS verification, HTTPError for status >= 300,
   TimeoutError for a hung response), so every existing `except` keeps
-  working;
+  working; a redirect is a failure, never followed (issue #21: the bot
+  token must not be re-sent to a Location target);
 - a connection the peer has closed is detected BEFORE the request is
   written; if the race is lost anyway, an idempotent call is retried once
   on a fresh connection while sendmessage is NEVER silently re-sent (its
   same-client_id retry belongs to the caller and its audit trail);
-- anything unusual (proxy configured, redirect, other scheme) takes the
-  original urlopen path;
+- anything unusual (proxy configured, other scheme, credentials in the
+  URL) takes the legacy urllib path, which api() runs through
+  _API_OPENER: urlopen's handlers with redirects refused;
 - concurrent callers never share a connection or each other's responses.
 
 Run from the repo root:
@@ -643,19 +645,36 @@ class PeerClosedProbeTests(unittest.TestCase):
 
 
 class LegacyPathTests(TransportCase):
-    def test_redirect_is_followed_by_urlopen_as_before(self):
-        # urlopen's global opener snapshots the proxy environment when it
-        # is first built; pin a proxy-free one so this test is hermetic.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with mock.patch.object(urllib.request, "_opener", opener):
-            out = self.call("redirect")
-        self.assertTrue(out["echo"])
-        self.assertEqual(self.stat("legacy"), 1)
-        # The pooled attempt meets the 302 first; urlopen then replays the
-        # request and follows the redirect with its own rules.
-        self.assertEqual(self.paths(), ["/redirect", "/redirect", "/echo"])
+    def test_redirect_is_refused_on_the_pool_path(self):
+        # Issue #21: a 302 is never followed, so the bearer token is never
+        # re-sent to the Location target. The pool meets the 302 first and
+        # raises HTTPError; nothing is replayed and /echo is never contacted.
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.call("redirect")
+        self.assertEqual(cm.exception.code, 302)
+        self.assertEqual(self.stat("legacy"), 0)
+        self.assertEqual(self.paths(), ["/redirect"])
 
-    def test_proxy_configured_takes_the_urlopen_path(self):
+    def test_redirect_is_refused_on_the_legacy_path(self):
+        # The same rule when api() takes the legacy urllib path (a proxy,
+        # userinfo or another scheme): _API_OPENER refuses the redirect.
+        # Pin a proxy-free opener so the test is hermetic, as urlopen's
+        # global opener would otherwise snapshot the environment's proxies.
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), ilink._NoRedirectHandler())
+        ilink._proxy_applies = lambda scheme, netloc: True
+        with mock.patch.object(ilink, "_API_OPENER", opener):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.call("redirect")
+        self.assertEqual(cm.exception.code, 302)
+        self.assertEqual(self.stat("legacy"), 1)
+        self.assertEqual(self.paths(), ["/redirect"])
+
+    def test_api_opener_carries_the_no_redirect_handler(self):
+        self.assertTrue(any(isinstance(h, ilink._NoRedirectHandler)
+                            for h in ilink._API_OPENER.handlers))
+
+    def test_proxy_configured_takes_the_legacy_path(self):
         seen = {}
 
         class Resp:
@@ -666,18 +685,18 @@ class LegacyPathTests(TransportCase):
                 return False
 
             def read(self):
-                return b'{"via": "urlopen"}'
+                return b'{"via": "legacy"}'
 
-        def fake_urlopen(req, timeout=None):
+        def fake_open(req, timeout=None):
             seen["req"] = req
             seen["timeout"] = timeout
             return Resp()
 
         ilink._proxy_applies = lambda scheme, netloc: True
-        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(ilink._API_OPENER, "open", fake_open):
             out = self.call("ilink/bot/getconfig", {"k": "v"}, token="TOK",
                             timeout=17)
-        self.assertEqual(out, {"via": "urlopen"})
+        self.assertEqual(out, {"via": "legacy"})
         req = seen["req"]
         self.assertEqual(seen["timeout"], 17)
         self.assertEqual(req.get_method(), "POST")
@@ -689,22 +708,22 @@ class LegacyPathTests(TransportCase):
         self.assertEqual(self.stat("legacy"), 1)
         self.assertEqual(self.srv.connections, 0)  # the pool was bypassed
 
-    def test_unsupported_scheme_takes_the_urlopen_path(self):
+    def test_unsupported_scheme_takes_the_legacy_path(self):
         ilink.BASE_URL = "ftp://example.invalid"
         called = {}
 
-        def fake_urlopen(req, timeout=None):
+        def fake_open(req, timeout=None):
             called["url"] = req.full_url
             raise urllib.error.URLError("stub")
 
-        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(ilink._API_OPENER, "open", fake_open):
             with self.assertRaises(urllib.error.URLError):
                 self.call("x")
         self.assertEqual(called["url"], "ftp://example.invalid/x")
 
-    def test_userinfo_in_the_url_takes_the_urlopen_path(self):
+    def test_userinfo_in_the_url_takes_the_legacy_path(self):
         ilink.BASE_URL = f"http://u:p@127.0.0.1:{self.srv.port}"
-        with mock.patch.object(urllib.request, "urlopen",
+        with mock.patch.object(ilink._API_OPENER, "open",
                                side_effect=urllib.error.URLError("stub")) as m:
             with self.assertRaises(urllib.error.URLError):
                 self.call("x")
