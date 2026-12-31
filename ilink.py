@@ -1250,8 +1250,10 @@ def _base_info():
     return info
 
 
-VERSION_CHECK_URL = ("https://api.github.com/repos/gfydfhcf/"
-                     "wechat-ilink-muse-bridge/releases/latest")
+# Update checks read this fork's releases. update-to installs whatever
+# these URLs serve, so they must never point at another project's code.
+VERSION_CHECK_URL = ("https://api.github.com/repos/GHJGHJ999/"
+                     "wechat2muse/releases/latest")
 VERSION_NOTIFY_FILE = os.path.join(BRIDGE, "version_notify.json")
 
 
@@ -1363,7 +1365,7 @@ def _update_notify_text(tag, rel):
     else:
         lines.append("【更新内容】（本次无更新说明）")
     url = rel.get("html_url") or (
-        "https://github.com/gfydfhcf/wechat-ilink-muse-bridge"
+        "https://github.com/GHJGHJ999/wechat2muse"
         f"/releases/tag/{tag}")
     lines.append(f"详情：{url}")
     lines.append("回「安装更新」我就在后台装好告诉你，回「暂时别了」就先不装。")
@@ -2318,12 +2320,12 @@ def cmd_update_offer_check(owner_id=None):
 # A deployment's local BRIDGE override is preserved across the swap
 # (the release file always carries the repo default); see
 # _preserve_bridge.
-UPDATE_RAW_BASE = ("https://raw.githubusercontent.com/gfydfhcf/"
-                   "wechat-ilink-muse-bridge")
-UPDATE_COMPARE_URL = ("https://api.github.com/repos/gfydfhcf/"
-                      "wechat-ilink-muse-bridge/compare")
-UPDATE_RELEASE_URL = ("https://api.github.com/repos/gfydfhcf/"
-                      "wechat-ilink-muse-bridge/releases/tags")
+UPDATE_RAW_BASE = ("https://raw.githubusercontent.com/GHJGHJ999/"
+                   "wechat2muse")
+UPDATE_COMPARE_URL = ("https://api.github.com/repos/GHJGHJ999/"
+                      "wechat2muse/compare")
+UPDATE_RELEASE_URL = ("https://api.github.com/repos/GHJGHJ999/"
+                      "wechat2muse/releases/tags")
 # Tags update-to accepts: vX.Y.Z with an optional prerelease suffix.
 # Anything else (spaces, '/', '..', '?#', extra segments, bare 'v')
 # is rejected as UPDATE_FAILED:bad_tag before any URL is built.
