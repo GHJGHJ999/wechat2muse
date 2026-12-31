@@ -30,9 +30,8 @@ and publishes the assets plus the `<name> sha256:` lines that
    password manager; do not use your personal everyday key):
 
    ```bash
-   gpg --batch --full-generate-key \
-     --quick-generate-key "wechat2muse Release <owner@example.com>" \
-     ed25519 sign never
+   gpg --batch --quick-generate-key \
+     "wechat2muse Release <owner@example.com>" ed25519 sign never
    gpg --armor --export-secret-keys "wechat2muse Release" > release-key.asc
    gpg --armor --export "wechat2muse Release" > release-pubkey.asc
    gpg --fingerprint --with-colons "wechat2muse Release" | grep '^fpr:'
@@ -49,7 +48,8 @@ and publishes the assets plus the `<name> sha256:` lines that
 3. Publish `release-pubkey.asc` in the repository (e.g. `docs/release-pubkey.asc`)
    or on your profile and tell users its 40-hex fingerprint. The key is
    **not** auto-trusted by the verifier: users must compare the fingerprint
-   out of band.
+   out of band. A signature made by a signing subkey is also accepted when
+   that primary key fingerprint matches.
 
 The workflow imports `RELEASE_SIGNING_KEY` into a temporary `GNUPGHOME`,
 signs `SHA256SUMS`, kills `gpg-agent` and deletes that temp directory, so
@@ -61,14 +61,18 @@ Requires `gh`, `python3` and (for signed releases) `gpg` with the owner's
 public key imported (`gpg --import release-pubkey.asc`).
 
 ```bash
-TAG=v1.5.0
+TAG=v1.6.0
 DIR="$(mktemp -d)"
 gh release download "$TAG" --repo GHJGHJ999/wechat2muse --dir "$DIR"
 
 # Download the release's source files into $DIR too (SHA256SUMS covers them):
 for f in ilink.py AGENTS.md ilink-watch.sh ilink-warm-wait.sh \
          ilink-dispatch.sh ilink-keeper.sh ilink-pending-watchdog.sh; do
-  gh api "repos/GHJGHJ999/wechat2muse/contents/$f?ref=$TAG" \
+  case "$f" in
+    *.sh) src="examples/muse-hook/$f" ;;
+    *)    src="$f" ;;
+  esac
+  gh api "repos/GHJGHJ999/wechat2muse/contents/$src?ref=$TAG" \
     --jq '.content' | base64 -d > "$DIR/$f"
 done
 

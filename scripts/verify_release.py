@@ -27,6 +27,12 @@ ARTIFACTS = (
     "ilink-keeper.sh",
     "ilink-pending-watchdog.sh",
 )
+# SHA256SUMS (and downloaded release dirs) use flat basenames, while the
+# hook scripts live under examples/muse-hook/ in the checkout.
+ARTIFACT_PATHS = {
+    name: f"examples/muse-hook/{name}"
+    for name in ARTIFACTS if name.endswith(".sh")
+}
 SHA_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  (.+)$")
 PUB_HASH_RE = re.compile(r"([^\s]+)\s+sha256:\s*([0-9a-fA-F]{64})",
                          re.IGNORECASE)
@@ -40,13 +46,36 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def artifact_path(root, name):
+    """Checkout path for a SHA256SUMS label; accept flat release dirs too."""
+    rel = ARTIFACT_PATHS.get(name, name)
+    mapped = os.path.join(root, rel)
+    if os.path.isfile(mapped):
+        return mapped
+    if rel != name:
+        flat = os.path.join(root, name)
+        if os.path.isfile(flat):
+            return flat
+    return mapped
+
+
 def build_sums(root):
-    """Return (sums_text, mapping path -> digest) for ARTIFACTS present."""
+    """Return (sums_text, mapping label -> digest) for every ARTIFACTS entry.
+
+    Fail loudly instead of silently omitting an artifact whose checkout path
+    does not match ARTIFACT_PATHS.
+    """
     entries = []
+    missing = []
     for name in ARTIFACTS:
-        path = os.path.join(root, name)
+        path = os.path.join(root, ARTIFACT_PATHS.get(name, name))
         if os.path.isfile(path):
             entries.append((sha256_file(path), name))
+        else:
+            missing.append(path)
+    if missing:
+        raise FileNotFoundError("missing release artifact(s): "
+                                + ", ".join(missing))
     return "".join(f"{digest}  {name}\n" for digest, name in entries), dict(
         (name, digest) for digest, name in entries)
 
@@ -83,7 +112,7 @@ def verify_sums(root, text, required=ARTIFACTS):
         if name not in listed:
             errors.append(f"missing from SHA256SUMS: {name}")
     for name, expected in listed.items():
-        path = os.path.join(root, name)
+        path = artifact_path(root, name)
         if not os.path.isfile(path):
             errors.append(f"missing file: {name}")
             continue
@@ -237,8 +266,19 @@ def verify_gpg(sums_path, sig_path, expected_fingerprint, gpg_bin="gpg",
     lines = [ln for ln in proc.stdout.splitlines()
              if ln.startswith("[GNUPG:] ")]
     good = any(ln.startswith("[GNUPG:] GOODSIG ") for ln in lines)
-    validsig = [ln.split()[2].upper() for ln in lines
-                if ln.startswith("[GNUPG:] VALIDSIG ")]
+    validsig = []
+    for ln in lines:
+        if not ln.startswith("[GNUPG:] VALIDSIG "):
+            continue
+        fields = ln.split()[2:]
+        if len(fields) < 3:
+            continue
+        validsig.append(fields[0].upper())
+        # For a subkey-signed release, VALIDSIG's 10th status field
+        # (ln.split()[11]) is the primary key fingerprint published by the
+        # owner; fields[0] is the signing (sub)key fingerprint.
+        if len(fields) >= 10:
+            validsig.append(fields[9].upper())
     if not good:
         return ["gpg reported no GOODSIG"]
     if not validsig:

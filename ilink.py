@@ -1190,7 +1190,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # release — a forgotten bump makes every deployment report itself
 # outdated forever, since the check compares this constant with the
 # latest release tag.
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
@@ -2839,8 +2839,8 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     # the ilink.py hash, and refusing them would break updates that
     # are otherwise verified. The notes and the code share one trust
     # anchor (the GitHub account) either way; see the publisher note
-    # in AGENTS.md — there is no signature yet (sigstore/GPG is a
-    # documented future direction, not implemented here).
+    # in AGENTS.md and docs/RELEASE_SIGNING.md for the optional
+    # detached GPG signature (`SHA256SUMS.asc`) and its verification.
     for kind, target, content in plan:
         if kind in HOOK_SCRIPT_FILES or kind == "AGENTS.md.new":
             label = kind if kind in HOOK_SCRIPT_FILES else "AGENTS.md"
@@ -7517,6 +7517,12 @@ def _note_context_warning(to_user_id, state):
 def _context_warning_text(to_user_id, status):
     state = status["state"]
     if state == "expired":
+        if status.get("age") is None:
+            return (f"CONTEXT_TOKEN_EXPIRED: context_token for "
+                    f"{to_user_id} was reported expired by the server "
+                    f"(local age unknown, TTL ~{int(status['ttl'])}s); "
+                    "briefings are queued and merged until the next inbound "
+                    "WeChat message refreshes it")
         return (f"CONTEXT_TOKEN_EXPIRED: cached context_token for "
                 f"{to_user_id} is ~{int(status['age'])}s old (TTL ~"
                 f"{int(status['ttl'])}s); briefings are queued and merged "
@@ -7542,14 +7548,24 @@ def _emit_context_warning(to_user_id, status):
 
 def _is_context_token_expiry_response(data):
     """Server signature of an expired cached context_token: ret == -2 or
-    'prepare failed', code 0 and no message_id. Distinct from a permanent
-    application error (non-zero errcode/code) or a delivered message."""
+    'prepare failed', code 0, errcode 0 and no message_id. Distinct from a
+    permanent application error (non-zero errcode/code) or a delivered
+    message."""
     if not isinstance(data, dict) or data.get("message_id"):
         return False
     if data.get("code", 0) not in (0, "0", None):
         return False
+    if _num(data.get("errcode")) not in (None, 0):
+        return False
     return (data.get("ret") == -2
             or "prepare failed" in str(data.get("errmsg", "")).lower())
+
+
+def _expired_server_status():
+    """Explicit expired status for a server-confirmed expiry, even when the
+    local contact age estimate is still fresh (or unknown)."""
+    return {"state": "expired", "age": None, "remaining": 0,
+            "ttl": _context_ttl_secs(), "warn_before": _context_warn_secs()}
 
 
 _context_queue_lock_state = threading.local()
@@ -7655,7 +7671,10 @@ def _queue_proactive(to_user_id, text):
 
 def _queue_expired_proactive(to_user_id, text, status=None):
     """Queue a briefing whose context_token has expired; report success so
-    cron/briefing callers do not treat a protocol limit as their own error."""
+    cron/briefing callers do not treat a protocol limit as their own error.
+    `status` is the age estimate or `_expired_server_status()` when expiry
+    was confirmed by the server; either way the CONTEXT_TOKEN_EXPIRED
+    warning is emitted."""
     if status is None:
         status = _context_token_status(to_user_id)
     n = _queue_proactive(to_user_id, text)
@@ -7710,14 +7729,33 @@ def _flush_proactive_queue(to_user_id):
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     marker = lines[0] if lines else ""
     if rc == 0 and marker in ("PROACTIVE_OK", "SEND_ALREADY_SENT"):
+        partial = 0
         with _context_queue_lock():
             q = _load_proactive_queue_unlocked()
             cur = [str(i) for i in ((q.get(to_user_id) or {}).get("items") or [])]
-            if cur == items:  # do not drop briefings queued during the send
-                q.pop(to_user_id, None)
+            # Drop only the prefix that was actually sent; briefings queued
+            # during the network send become a new ledger batch so they are
+            # never replayed under the already-sent ctxq-<batch_id> key.
+            if cur[:len(items)] == items:
+                leftover = cur[len(items):]
+                if leftover:
+                    ent = q.get(to_user_id) or {}
+                    ent["items"] = leftover
+                    ent["batch_id"] = secrets.token_hex(8)
+                    ent["updated_at"] = int(time.time())
+                    q[to_user_id] = ent
+                    partial = len(leftover)
+                else:
+                    q.pop(to_user_id, None)
                 _save_proactive_queue_unlocked(q)
-        print(f"CONTEXT_QUEUE_FLUSHED:{to_user_id}:{len(items)} item(s) "
-              f"merged -> {marker}", file=sys.stderr, flush=True)
+        if partial:
+            print(f"CONTEXT_QUEUE_FLUSHED_PARTIAL:{to_user_id}:{len(items)} of "
+                  f"{len(items) + partial} item(s) merged -> {marker}; "
+                  f"{partial} item(s) queued in a new batch",
+                  file=sys.stderr, flush=True)
+        else:
+            print(f"CONTEXT_QUEUE_FLUSHED:{to_user_id}:{len(items)} item(s) "
+                  f"merged -> {marker}", file=sys.stderr, flush=True)
         return 1
     print(f"CONTEXT_QUEUE_DEFERRED:{to_user_id}:{marker[:120]}",
           file=sys.stderr, flush=True)
@@ -7883,7 +7921,8 @@ def cmd_proactive(to_user_id, text, key=None, queue_on_expiry=True):
         if outcome2 != "ok":
             if (queue_on_expiry and _proactive_queue_enabled()
                     and _is_context_token_expiry_response(data)):
-                return _queue_expired_proactive(to_user_id, text)
+                return _queue_expired_proactive(
+                    to_user_id, text, _expired_server_status())
             print(f"PROACTIVE_FAILED:{str(data)[:200]}")
             return 1
     elif outcome != "ok":
@@ -7891,7 +7930,8 @@ def cmd_proactive(to_user_id, text, key=None, queue_on_expiry=True):
         # retry can fix it (round 4, M-11).
         if (queue_on_expiry and _proactive_queue_enabled()
                 and _is_context_token_expiry_response(data)):
-            return _queue_expired_proactive(to_user_id, text)
+            return _queue_expired_proactive(
+                to_user_id, text, _expired_server_status())
         print(f"PROACTIVE_FAILED:{str(data)[:200]}")
         return 1
     # The server accepted the message: clear the stale marker now,
@@ -8392,8 +8432,9 @@ def cmd_reply(to_user_id, texts, key, ctx=None, as_json=False, guard=True,
     TOKEN_STALE (as for send), 4 newer messages are waiting in the queue
     (re-compose, or pass --no-guard on the last round) — the REPLY_* / SEND_*
     marker lines say which. Recipient must be an allowlisted owner: a reply
-    answers a message that was queued for an owner, so this is code-enforced
-    here even though send/proactive trust their local caller."""
+    answers a message that was queued for an owner, so this is stricter than
+    the ILINK_SEND_ALLOWLIST check that send/proactive enforce via
+    _check_send_recipient."""
     s = load_session()
     token = s.get("bot_token")
     if not token:

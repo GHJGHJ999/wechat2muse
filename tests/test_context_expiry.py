@@ -105,10 +105,11 @@ class ContextExpiryTests(BridgeCase):
         self.script[:] = [
             {"code": 0, "ret": -2, "errmsg": ""},
             {"code": 0, "ret": -2, "errmsg": "prepare failed"}]
-        rc, out, _ = self.run_cmd(ilink.cmd_proactive, self.OWNER, "digest")
+        rc, out, err = self.run_cmd(ilink.cmd_proactive, self.OWNER, "digest")
         self.assertEqual(rc, 0, out)
         self.assertIn("RETRY_WITHOUT_TOKEN", out)
         self.assertIn("PROACTIVE_QUEUED:1", out)
+        self.assertIn("CONTEXT_TOKEN_EXPIRED", err)
         self.assertEqual(ilink._load_proactive_queue()[self.OWNER]["items"],
                          ["digest"])
         # The refreshed inbound message delivers it once.
@@ -127,6 +128,54 @@ class ContextExpiryTests(BridgeCase):
         self.assertEqual(rc, 1)
         self.assertIn("PROACTIVE_FAILED", out)
         self.assertEqual(ilink._load_proactive_queue(), {})
+
+    def test_errcode_prepare_failed_is_not_queued(self):
+        self.set_contact(1)
+        data = {"code": 0, "errcode": -1, "errmsg": "prepare failed"}
+        self.assertFalse(ilink._is_context_token_expiry_response(data))
+        self.script[:] = [data, data]
+        rc, out, _ = self.run_cmd(ilink.cmd_proactive, self.OWNER, "digest")
+        self.assertEqual(rc, 1)
+        self.assertIn("PROACTIVE_FAILED", out)
+        self.assertNotIn("PROACTIVE_QUEUED", out)
+        self.assertEqual(ilink._load_proactive_queue(), {})
+
+    def test_server_confirmed_expiry_warns_when_local_status_is_fresh(self):
+        self.set_contact(1)
+        self.script[:] = [{"code": 0, "ret": -2, "errmsg": "prepare failed"},
+                          {"code": 0, "ret": -2, "errmsg": "prepare failed"}]
+        rc, out, err = self.run_cmd(ilink.cmd_proactive, self.OWNER, "digest")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PROACTIVE_QUEUED:1", out)
+        self.assertIn("CONTEXT_TOKEN_EXPIRED", err)
+        self.assertIn("reported expired by the server", err)
+
+    def test_briefing_queued_during_inflight_flush_gets_fresh_batch(self):
+        self.set_contact(1)
+        real_capture = ilink._capture_stdout
+        real_queue = ilink._queue_proactive
+
+        def queue_during_send(fn, *args, **kwargs):
+            real_queue(self.OWNER, "C")
+            return real_capture(fn, *args, **kwargs)
+
+        self.assertEqual(real_queue(self.OWNER, "A"), 1)
+        old_batch = ilink._load_proactive_queue()[self.OWNER]["batch_id"]
+        with mock.patch.object(ilink, "_capture_stdout",
+                               side_effect=queue_during_send):
+            rc, _, err = self.run_cmd(ilink._flush_proactive_queue, self.OWNER)
+        self.assertEqual(rc, 1)
+        self.assertIn("CONTEXT_QUEUE_FLUSHED_PARTIAL", err)
+        self.assertEqual(self.sent_texts(), ["A"])
+        q = ilink._load_proactive_queue()
+        self.assertEqual(q[self.OWNER]["items"], ["C"])
+        self.assertNotEqual(q[self.OWNER]["batch_id"], old_batch)
+        # Next flush sends C under the fresh key: no KEY_BINDING_MISMATCH.
+        rc, _, err2 = self.run_cmd(ilink._flush_proactive_queue, self.OWNER)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.sent_texts(), ["A", "C"])
+        self.assertEqual(ilink._load_proactive_queue(), {})
+        self.assertNotIn("CONTEXT_QUEUE_DEFERRED", err2)
 
     def test_login_token_expired_is_not_queued(self):
         self.set_contact(500)
