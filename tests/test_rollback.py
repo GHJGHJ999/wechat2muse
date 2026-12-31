@@ -88,6 +88,24 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self._read(self.script), "x = 1\n")
 
+    def test_equal_mtime_prefers_pre_rollback_copy(self):
+        # Backups written within one clock tick tie on mtime. The
+        # pre-rollback copy is the newest file by construction, so it must
+        # win the tie whatever order the directory lists them in (the old
+        # max() returned the first tie it met, i.e. listing order).
+        old = self._backup(self.script, "x = 2\n", ".bak-v1.0.0")
+        pre = self._backup(self.script, "x = 1\n", ".bak-pre-rollback-1")
+        stamp = 1_700_000_000
+        os.utime(old, (stamp, stamp))
+        os.utime(pre, (stamp, stamp))
+        real_listdir = os.listdir
+
+        def old_backup_listed_first(d):
+            return sorted(real_listdir(d), key=lambda n: "pre-rollback" in n)
+
+        with mock.patch.object(os, "listdir", side_effect=old_backup_listed_first):
+            self.assertEqual(ilink._newest_backup(self.script), pre)
+
     def test_mid_swap_failure_restores_swapped(self):
         # Five targets now (ilink.py + all hook scripts); the second
         # swap fails: the first must be restored from its

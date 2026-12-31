@@ -235,6 +235,16 @@ home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
 编辑过的副本——`/etc` 不随 VM 替换保留，丢了靠 keeper / cron
 锚点从备份恢复。
 
+**systemd 出网注意**：systemd 服务不继承 agent shell 的代理环境，
+daemon 须直连出网；若轮询一直报
+`POLL_ERROR:<urlopen error [SSL: WRONG_VERSION_NUMBER] wrong version number>`，
+而同机 hook 与手动命令轮询正常，就是代理环境没进 unit。两条路：
+unit 里显式写免密代理的环境变量（`Environment=https_proxy=http://<免密代理地址>`，
+http/https 大小写四行；带密码的代理地址绝不能写进 unit），或改由
+agent shell 拉起 daemon（nohup 后台进程）+ 分发器每轮幂等启动器保活
+（见 issue #25；`ilink-daemon-off` 可暂停 keeper 恢复 systemd unit，
+避免两套打架）。
+
 细节见 `examples/muse-hook/README.md` 与 `AGENTS.md` §2、§2.5、§4。
 
 ## 1.5：更像官方客户端，也更适合和 Muse 聊天
@@ -353,7 +363,7 @@ iLink 服务器**。官方行为是对照腾讯插件的文档与源码实现的
 
 做到 100× 以上的，是**随状态规模增长的开销**（账本越大 1.3 越慢，1.4 不变：10 万 key 起进程内发送成本超过 100×）。**daemon 的反应延迟**（中位数）提速 58–73×。其余的撞到了下限，逐条说明，不替它们编理由：
 
-- **命令行单次 `ilink.py send`（≈ 93 ms）**：其中约 70–80 ms 是启动 Python 解释器、导入标准库、编译这个近万行的单文件脚本——1.3 同样要付（冷启动 68 ms 对 71 ms，持平）。算法部分已从“随账本线性增长”变成常数，所以账本越大提速越多（1.5 万 3.6×、10 万 16×、50 万 73×），但生产常见的 1–2 万 key 量级，上限就是进程启动。再快只能引入常驻服务或字节码缓存，会破坏“单文件、可 `update-to` 整体替换”的部署契约，没做。
+- **命令行单次 `ilink.py send`（≈ 93 ms）**：其中约 70–80 ms 是启动 Python 解释器、导入标准库、编译这个近万行的单文件脚本——1.3 同样要付（冷启动 68 ms 对 71 ms，持平）。算法部分已从“随账本线性增长”变成常数，所以账本越大提速越多（1.5 万 3.6×、10 万 16×、50 万 73×），但生产常见的 1–2 万 key 量级，上限就是进程启动。钩子（`ilink-watch.sh`、`ilink-dispatch.sh`）已改为经 runpy 启动 `ILINK_CLIENT` 指向的同一个单文件：CPython 缓存字节码，省掉每次的编译（WSL 实测，立即退出的命令只计启动耗时：脚本方式约 123 ms，钩子方式约 59 ms）；单文件与 `update-to` 整体替换的部署契约不变。手动运行的 `python3 ilink.py …` 仍是脚本方式、每次编译。再往下只能引入常驻服务。
 - **落盘提交（`poll` + `commit` ≈ 10 ms）**：一次耐久提交至少 3 次 fsync（暂存 → seen ids → 游标），每次 1.2–3.5 ms。再往下只能放弃“先落盘、再推进游标”的不丢消息保证，不做。
 - **媒体收发（1.3–1.4×）**：瓶颈是 AES-128-ECB 与 md5 的带宽，不是 Python 代码。
 - **2000 条突发（1.4×）**：JSON 解析与逐批落盘。

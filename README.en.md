@@ -298,6 +298,20 @@ edited copy next to the data dir — `/etc` does not survive a VM
 replacement, and a lost unit is restored from backup by the keeper /
 cron anchor.
 
+**systemd egress note**: a systemd service does not inherit the agent
+shell's proxy environment, so the daemon needs direct egress. If
+polling keeps failing with `POLL_ERROR:<urlopen error
+[SSL: WRONG_VERSION_NUMBER] wrong version number>` while hooks and
+manual commands on the same machine poll fine, the proxy environment
+never reached the unit. Two fixes: add no-auth proxy variables to the
+unit explicitly (`Environment=https_proxy=http://<no-auth proxy>`,
+all four http/https upper/lowercase lines; never put an authenticated
+proxy URL with a password in a unit file), or start the daemon from
+the agent shell instead (nohup background process) with the dispatcher
+running an idempotent starter every round to keep it alive (see issue
+#25; touch `ilink-daemon-off` to pause the keeper's systemd-unit
+restore so the two drivers don't fight).
+
 Details: `examples/muse-hook/README.md` and `AGENTS.md` §2, §2.5, §4.
 
 ## 1.5: closer to the official client, better for talking to Muse
@@ -477,9 +491,14 @@ excuses invented:
   71 ms, on par). The algorithmic part went from "linear in the ledger" to
   constant, so the bigger the ledger the bigger the gain (15 k: 3.6×,
   100 k: 16×, 500 k: 73×), but at the 10–20 k keys typical in production the
-  ceiling is process start-up. Going further means a resident service or a
-  bytecode cache, which would break the "single file, replaced whole by
-  `update-to`" deployment contract, so it was not done.
+  ceiling is process start-up. The hooks (`ilink-watch.sh`, `ilink-dispatch.sh`)
+  now start the same single file through runpy, from the directory that
+  `ILINK_CLIENT` points to. CPython caches its bytecode, so the per-call compile
+  is gone. Start-up alone, for a command that exits at once (WSL): about 123 ms
+  as a script, about 59 ms from the hooks. The single file and the "replaced
+  whole by `update-to`" contract are unchanged. A manual `python3 ilink.py …`
+  still runs as a script and compiles each time. Going further means a resident
+  service.
 - **Durable commit (`poll` + `commit` ≈ 10 ms)**: one durable commit needs
   at least 3 fsyncs (staging → seen ids → cursor) at 1.2–3.5 ms each. Going
   lower means giving up "write to disk first, then advance the cursor" —
